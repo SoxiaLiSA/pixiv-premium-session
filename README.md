@@ -2,8 +2,10 @@
 
 [![](https://jitpack.io/v/SoxiaLiSA/pixiv-premium-session.svg)](https://jitpack.io/#SoxiaLiSA/pixiv-premium-session)
 
-纯 JVM Kotlin 借号会话管理库，从 [Pixiv-Shaft](https://github.com/SoxiaLiSA/Pixiv-Shaft) 生产环境抽离，用于管理「借用第三方高权限账号完成检索与翻页」过程中的核心状态与并发问题：
+纯 JVM Kotlin 借号会话管理库，从 [Pixiv-Shaft](https://github.com/CeuiLiSA/Pixiv-Shaft) 生产环境抽离，用于管理「借用第三方高权限账号完成检索与翻页」过程中的核心状态与并发问题：
 
+- 强制借号来源归属（`BorrowSource`：区分精确渠道/构建标识 `id` 与归属应用 `app`，透传派发、缓存查询与观测事件）
+- 最小权限凭据视图（`BorrowedAccess`：业务请求回调只拿到 `uid` / `accessToken` / `authorizationHeader()` / `expiresAtMs`，接触不到 `refreshToken` 或宿主 `payload` / 号主 PII）
 - 账号派发、缓存游标延迟借号（含 HTTP 409 重放窗口过期换新 `requestId`）
 - 主动续期（服务端标记过期 / 本地过期窗口到期）与被动续期（上游返回 token 失效后刷新并重试一次）
 - OAuth 刷新轮转后的 `NonCancellable` 持久化前置校验（落盘失败则拒绝继续，避免刷新后新 token 丢失）
@@ -36,8 +38,9 @@ dependencies {
 }
 ```
 
-> 包名：`ceui.pixiv.nana7mi.session`（保持与既有接入方源码兼容）。  
-> 最低要求：JVM 11+ / Android `minSdk 21+`（需 Kotlin Coroutines 环境）。
+> 包名：`ceui.pixiv.nana7mi.session`。  
+> 最低要求：JVM 11+ / Android `minSdk 21+`（需 Kotlin Coroutines 环境）。  
+> 从 `1.0.0` 升级的用户请参见 [第 8 节：从 1.0.0 迁移到 2.0.0](#8-从-100-迁移到-200)。
 
 ---
 
@@ -47,34 +50,52 @@ dependencies {
 
 1. **`Nana7miSessionEngine<A>`（进程级 / 单例）**
    - 构造过程不做任何 I/O，不启线程、不启协程，可直接放在 DI `@Singleton` 中。
-   - 内部持有一个进程级 `SerialExecutionCoordinator`（FIFO `Semaphore(1)`）和一个 `NetworkRetryExecutor`，供它创建的所有会话共享。
-   - 实现 `AutoCloseable`：调用 `close()` 后，再调 `newSession()` 会抛出 `SessionEngineClosedException`，存量会话的新借号请求会直接返回 `AcquireResult.Closed`；已在途的 `NonCancellable` 落盘会自然完成。**进程级引擎不要在单次搜索结束后关闭。**
+   - 内部持有一个进程级 `SerialExecutionCoordinator`（默认 FIFO `Semaphore(1)`，也可在构造时注入自定义实例）和一个 `NetworkRetryExecutor`，供它创建的所有会话共享；暴露 `borrowSource`、`isClosed`、`config`、`serialCoordinator`、`retryExecutor`。
+   - 实现 `AutoCloseable`：调用 `close()` 后，`isClosed` 变为 `true`，再调 `newSession()` 会抛出 `SessionEngineClosedException`，存量会话的新借号请求会直接返回 `AcquireResult.Closed`；已在途的 `NonCancellable` 落盘会自然完成。**进程级引擎不要在单次搜索结束后关闭。**
 2. **`BorrowedSession<A>`（单次搜索 / 单套翻页游标级别）**
-   - 每次发起新的首屏请求时，必须通过 `engine.newSession()` 创建新实例。
+   - 每次发起新的首屏请求时，必须通过 `engine.newSession()` 创建新实例；自动继承引擎的 `borrowSource`。
    - 原因：如果上一轮搜索被取消得较晚，旧协程的延迟回写只会作用在旧 `BorrowedSession` 上，不会污染新一轮搜索的 `next_url` 翻页上下文。
 
 ---
 
-## 3. 配置项一览（必填 5 项 + 可选 9 项）
+## 3. 配置项一览
 
-`Nana7miSessionEngine.create<A> { ... }`（或 `Nana7miSessionConfig.builder<A>()`）配置字段全部来自 `ceui.pixiv.nana7mi.session.Nana7miSessionConfig`：
+`Nana7miSessionConfig` 包含 **必填 5 项 + 可选 9 项**；通过 `Nana7miSessionEngine.create<A> { ... }` / `Nana7miSessionEngine.builder<A>()` 构建引擎时，还可额外配置可选的 `serialCoordinator`：
 
-| 字段 | 是否必填 | 默认值 | 说明 |
-|---|---|---|---|
-| `borrowSource` | **必填** | 无 | `BorrowSource`：声明借号发起方来源（精确标识 `id` 与归属应用 `app`，如 `BorrowSource.SHAFT_GITHUB_RELEASE`、`BorrowSource.of("pixez")`、`BorrowSource.of("pixiv-viewer-app")`），自动透传至 `AccountDispatcher`、`BorrowedPageCache` 与观测事件 |
-| `dispatcher` | **必填** | 无 | `AccountDispatcher<A>`：接收 `DispatchRequest(requesterUid, requestId, source)` 向后端借号，必须把 HTTP/网络/解析异常映射为 `AcquireResult<A>` |
-| `tokenRefresher` | **必填** | 无 | `AccountTokenRefresher`：用借来账号的 `refreshToken` 独立刷新，**严禁修改宿主当前登录态** |
-| `payloadUpdater` | **必填** | 无 | `AccountPayloadUpdater<A>`：把刷新后的新 token 与会员判定合并回宿主账号对象 `A` |
-| `reportStore` | **必填** | 无 | `AccountReportStore<A>`：持久化刷新后的新账号或吊销的 refresh token，并尝试上报后端 |
-| `authFailureClassifier` | 可选 | `AuthFailureClassifier.NEVER` | 识别上游接口「access token 过期」错误。**不配置则不会触发请求失败后的被动刷新重试** |
-| `accessPolicy` | 可选 | `SessionAccessPolicy.ALWAYS_ALLOWED` | 借号前门禁（例如渠道隔离：返回 `AccessDecision.Denied(reason)` 直接短路，不发任何网络请求） |
-| `retryPolicy` | 可选 | `NetworkRetryPolicy.DEFAULT` | 默认总预算 `15_000ms`、重试延迟 `250ms`、最小剩余窗口 `1_000ms`、`maxRetries = 1` |
-| `transportFailureClassifier` | 可选 | `TransportFailureClassifier.DEFAULT` | 识别可重试传输错误（超时/DNS/建连/Socket/Cronet/IO）；TLS 与取消默认不重试 |
-| `requestIdGenerator` | 可选 | `RequestIdGenerator.UUID` | 生成贯穿缓存查询、借号派发与埋点的幂等 `requestId` |
-| `clock` | 可选 | `SessionClock.SYSTEM` | 墙钟（token 过期判定）+ 单调时钟（重试预算、串行等待耗时） |
-| `observer` | 可选 | `SessionObserver.NO_OP` | 仅含元数据的结构化事件回调，可用 `SessionObserver.composite(...)` 组合多个观察者 |
-| `tokenValidDurationMs` | 可选 | `55 * 60_000L`（55 分钟） | 本地刷新后重新计算的过期窗口，必须 `> 0` |
-| `ioDispatcher` | 可选 | `Dispatchers.IO` | `ExecutionLease.guarded` 执行借号与 OAuth 刷新的调度器 |
+| 字段 | 所属配置 | 是否必填 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `borrowSource` | `Config` / `Engine` | **必填** | 无 | `BorrowSource`：声明借号发起方来源（精确标识 `id` 与归属应用 `app`），也支持 Builder 便捷方法 `borrowSource(id)` / `borrowSource(id, app)`；自动透传至 `AccountDispatcher`、`BorrowedPageCache` 与观测事件 |
+| `dispatcher` | `Config` / `Engine` | **必填** | 无 | `AccountDispatcher<A>`：接收 `DispatchRequest(requesterUid, requestId, source)` 向后端借号，必须把 HTTP/网络/解析异常映射为 `AcquireResult<A>` |
+| `tokenRefresher` | `Config` / `Engine` | **必填** | 无 | `AccountTokenRefresher`：用借来账号的 `refreshToken` 独立刷新，**严禁修改宿主当前登录态** |
+| `payloadUpdater` | `Config` / `Engine` | **必填** | 无 | `AccountPayloadUpdater<A>`：把刷新后的新 token 与会员判定合并回宿主账号对象 `A` |
+| `reportStore` | `Config` / `Engine` | **必填** | 无 | `AccountReportStore<A>`：持久化刷新后的新账号或吊销的 refresh token，并尝试上报后端 |
+| `authFailureClassifier` | `Config` / `Engine` | 可选 | `AuthFailureClassifier.NEVER` | 识别上游接口「access token 过期」错误。**不配置则不会触发请求失败后的被动刷新重试** |
+| `accessPolicy` | `Config` / `Engine` | 可选 | `SessionAccessPolicy.ALWAYS_ALLOWED` | 借号前门禁（例如渠道隔离：返回 `AccessDecision.Denied(reason)` 直接短路，不发任何网络请求；也提供工厂 `SessionAccessPolicy.denied(reason)`） |
+| `retryPolicy` | `Config` / `Engine` | 可选 | `NetworkRetryPolicy.DEFAULT` | 默认总预算 `15_000ms`、重试延迟 `250ms`、最小剩余窗口 `1_000ms`、`maxRetries = 1`（另有 `NetworkRetryPolicy.NONE` 关闭重试） |
+| `transportFailureClassifier` | `Config` / `Engine` | 可选 | `TransportFailureClassifier.DEFAULT` | 识别可重试传输错误（超时/DNS/建连/Socket/Cronet/IO）；TLS 与取消默认不重试 |
+| `requestIdGenerator` | `Config` / `Engine` | 可选 | `RequestIdGenerator.UUID` | 生成贯穿缓存查询、借号派发与埋点的幂等 `requestId` |
+| `clock` | `Config` / `Engine` | 可选 | `SessionClock.SYSTEM` | 墙钟（token 过期判定）+ 单调时钟（重试预算、串行等待耗时） |
+| `observer` | `Config` / `Engine` | 可选 | `SessionObserver.NO_OP` | 仅含元数据的结构化事件回调，可用 `SessionObserver.composite(...)` 组合多个观察者 |
+| `tokenValidDurationMs` | `Config` / `Engine` | 可选 | `55 * 60_000L`（55 分钟） | 本地刷新后重新计算的过期窗口，必须 `> 0` |
+| `ioDispatcher` | `Config` / `Engine` | 可选 | `Dispatchers.IO` | `ExecutionLease.guarded` 执行借号与 OAuth 刷新的调度器 |
+| `serialCoordinator` | 仅 `Engine` | 可选 | 引擎内置默认实现 | 注入自定义的 `SerialExecutionCoordinator`（例如跨引擎共享或单测替换） |
+
+### 3.1 `BorrowSource` 借号来源规范
+
+`BorrowSource` 用两个不可变规范化字段描述借号源头：
+
+- `id`：精确的平台 / 渠道 / 构建变体标识（如 `shaft-github-release`、`shaft-google-debug`、`pixez`、`pixiv-viewer-app`）
+- `app`：归属应用族标识（如 `shaft`、`pixez`、`pixiv-viewer-app`），可用 `source.isApp("shaft")` 判断归属
+
+构造方式与规则：
+
+- **内置 Shaft 常量**：`BorrowSource.SHAFT_GITHUB_DEBUG`、`BorrowSource.SHAFT_GITHUB_RELEASE`、`BorrowSource.SHAFT_GOOGLE_DEBUG`、`BorrowSource.SHAFT_GOOGLE_RELEASE`
+- **工厂方法**：
+  - `BorrowSource.shaft(channel, buildType)` → `id = "shaft-<channel>-<buildType>"`, `app = "shaft"`
+  - `BorrowSource.variant(app, vararg qualifiers)` → 用 `-` 拼接生成 `id`，同时将 `app` 固定为指定应用名
+  - `BorrowSource.of(id, app = null)` / `BorrowSource.create { ... }` / `BorrowSource.builder()` → 未显式传入 `app` 时通过 `BorrowSource.deriveApp(id)` 自动推导
+- **规范化与校验**：自动 `trim()` 并转小写，必须满足 `^[a-z0-9][a-z0-9._-]{0,63}$`（最长 `BorrowSource.MAX_LENGTH = 64`）。所有 `shaft` 或 `shaft-*` 的 `id` 一律强制归属 `app = BorrowSource.APP_SHAFT`（`"shaft"`），显式传其他 `app` 会抛 `IllegalArgumentException`；其他带连字符的第三方标识（如 `pixiv-viewer-app`）默认保留完整 `id` 作为 `app`，除非显式指定 `app` 或使用 `variant(...)`。
+- **推荐传输约定**：请求头常量 `BorrowSource.HEADER_SOURCE`（`X-Borrow-Source`）与 `BorrowSource.HEADER_APP`（`X-Borrow-App`），配合后端签名 JSON Body 的 `source` / `app` 字段使用。
 
 ---
 
@@ -127,11 +148,17 @@ fun createEngine(
     dispatcher = AccountDispatcher { request ->
         if (request.requesterUid <= 0L) return@AccountDispatcher AcquireResult.InvalidRequest
         try {
+            // 建议同时透传请求头 BorrowSource.HEADER_SOURCE / BorrowSource.HEADER_APP
+            // 以及签名 Body 字段 source / app（服务端若不支持新 Body 字段可按能力协商降级仅发 Header）
             val resp = backendApi.dispatch(
                 uid = request.requesterUid,
                 requestId = request.requestId,
                 source = request.source.id,
                 app = request.source.app,
+                headers = mapOf(
+                    BorrowSource.HEADER_SOURCE to request.source.id,
+                    BorrowSource.HEADER_APP to request.source.app,
+                ),
             )
             when (resp.httpCode) {
                 200 -> {
@@ -222,7 +249,35 @@ fun createEngine(
 }
 ```
 
-### 4.2 首屏与翻页编排
+### 4.2 缓存端口示例（`BorrowedPageCache`）
+
+若接入服务端共享搜索缓存，实现 `BorrowedPageCache<T>` 时 `lookup` 会收到与派发一致的 `source: BorrowSource`，可用于按来源计费与归因：
+
+```kotlin
+import ceui.pixiv.nana7mi.session.BorrowSource
+import ceui.pixiv.nana7mi.session.BorrowedPageCache
+
+class RemoteSearchPageCache(
+    private val requesterUid: Long,
+    private val cacheKey: String,
+) : BorrowedPageCache<SearchPage> {
+    override suspend fun lookup(requestId: String?, source: BorrowSource): SearchPage? =
+        cacheApi.lookup(
+            uid = requesterUid,
+            key = cacheKey,
+            requestId = requestId,
+            source = source.id,
+            app = source.app,
+        )
+
+    override fun store(page: SearchPage) {
+        // 仅在真实借号请求成功后触发，绝不会写入 fallback / directRequest 的结果
+        cacheApi.storeAsync(requesterUid, cacheKey, page)
+    }
+}
+```
+
+### 4.3 首屏与翻页编排
 
 ```kotlin
 import ceui.pixiv.nana7mi.session.BorrowedPageCache
@@ -327,7 +382,7 @@ stateDiagram-v2
 关键运行时不变量：
 
 1. **`Lost` 不可逆**：一旦进入 `Lost`，后续任何 `acquireReady` / `acquireForCachedCursor` / `executeWithRefresh` 都不会把状态改回 `Active` 或 `CachedCursor`；`executeNextPage` 会直接走 `endPagination(PaginationEndReason.ALREADY_LOST)`，绝不用调用方自己的非会员 token 去请求高权限游标。
-2. **首屏前置门禁优先于缓存**：如果引擎已关闭、会话已 `Lost` 或 `accessPolicy` 拒绝，`executeFirstPage` 会直接走 `fallback`，**不会**触发 `cache.lookup` 或申请串行锁。
+2. **首屏前置门禁优先于缓存**：如果引擎已关闭、会话已 `Lost` 或 `accessPolicy` 拒绝，`executeFirstPage` 会直接走 `fallback`，**不会**触发 `cache.lookup` 或申请串行锁；翻页若处于 `CachedCursor` 且引擎已关闭或被 `accessPolicy` 拒绝，同样跳过缓存并结束翻页。
 3. **缓存命中与延迟借号（409 协议）**：
    - 首屏命中 `cache` 时，框架调用 `markCursorFromCache(paidRequestId, idempotencyEnabled)` 进入 `CachedCursor`（不消耗串行锁、不借号）。
    - 翻页若缓存未命中，`executeNextPage` 在串行锁内调用 `acquireForCachedCursor`：先拿首屏已扣费的 `paidRequestId` 去借号（避免重复扣额度）；若后端返回 `AcquireResult.HttpFailure(409)`（重放窗口已过期），框架发出 `SessionEvent.PaidRequestIdRejected` 并用 `requestIdGenerator.nextId()` 自动重试一次。
@@ -341,7 +396,7 @@ stateDiagram-v2
    - 首屏决定走 `fallback`、或翻页发现处于 `Idle` 决定走 `directRequest` 时，都会先退出 `serialCoordinator.run` 释放信号量，再执行自有账号请求。
 6. **缓存与观察者故障隔离**：
    - `BorrowedPageCache.lookup` / `store` 抛出的 `Exception` 会被捕获并上报 `SessionEvent.CacheOperationFailed`，按未命中 / 跳过回写降级，不会导致主请求失败；`store` 仅在真实借号请求成功后调用，绝不把 `fallback` 或 `directRequest` 的结果写入借号缓存。
-   - `SessionObserver.onEvent` 抛出的 `Exception` 被 `SafeSessionObserver` 与 `SessionObserver.composite` 隔离，不影响状态机与返回结果。
+   - `SessionObserver.onEvent` 抛出的 `Exception` 被 `SafeSessionObserver` 与 `SessionObserver.composite` 隔离，不影响状态机与返回结果；所有借号派发与延迟借号事件（`FetchStarted`、`FetchCompleted`、`PaidRequestIdRejected`、`CachedCursorBorrowStarted`）均携带 `source: BorrowSource`。
 7. **有界重试规则（`NetworkRetryExecutor`）**：
    - 预算按单调时钟从第 1 次尝试开始计算：`remainingMs = totalBudgetMs - elapsedMs - retryDelayMs`。若 `remainingMs <= 0` 或 `< minRetryWindowMs`，不再重试。
    - 重试尝试本身受 `withTimeoutOrNull(remainingMs)` 约束；若内部预算超时，会抛出/返回**第 1 次尝试的原始错误**，而外部协程取消则正常抛出 `CancellationException`。
@@ -372,12 +427,26 @@ stateDiagram-v2
 
 本库以 **Kotlin Coroutines 为主入口**：
 
-- **纯 Java 可直接流式使用的部分**：不可变配置与值对象及其 Builder / 工厂方法（`NetworkRetryPolicy.builder()`、`BorrowedAccount.builder(payload)`、`RateLimitInfo.builder()`、`RefreshedTokens.builder()`、`Nana7miSessionConfig.builder()`、`Nana7miSessionEngine` 构造与 `try-with-resources` 关闭、`MembershipPolicy.attribute` / `merge`、`SessionObserver.composite`、`InMemoryAccountReportStore`）。验证见 `src/test/java/ceui/pixiv/nana7mi/session/JavaInteropTest.java`。
-- **需要 Kotlin 协程的部分**：`AccountDispatcher.dispatch`、`AccountTokenRefresher.refresh`、`AccountReportStore.*`、`BorrowedPageCache.lookup` 以及 `BorrowedSession` 的执行方法均为 Kotlin `suspend` 函数，面向 Kotlin 协程调用方设计；从纯 Java 直接调用会暴露 `Continuation` 参数，不建议在纯 Java 代码里直接实现异步端口。
+- **纯 Java 可直接流式使用的部分**：不可变配置与值对象及其 Builder / 工厂方法（`BorrowSource` 常量与 `of` / `shaft` / `variant` / `deriveApp` / `builder()`、`DispatchRequest.builder()`、`BorrowedAccess.of(...)`、`NetworkRetryPolicy.builder()`、`BorrowedAccount.builder(payload)`、`RateLimitInfo.builder()`、`RefreshedTokens.builder()`、`Nana7miSessionConfig.builder()`、`Nana7miSessionEngine.builder()` / 构造与 `try-with-resources` 关闭、`FirstPageRequest.builder()`、`NextPageRequest.builder()`、`SessionAccessPolicy.denied(...)`、`MembershipPolicy.attribute` / `merge`、`SessionObserver.composite`、`InMemoryAccountReportStore`）。验证见 `src/test/java/ceui/pixiv/nana7mi/session/JavaInteropTest.java`。
+- **需要 Kotlin 协程的部分**：`AccountDispatcher.dispatch`、`AccountTokenRefresher.refresh`、`AccountReportStore.*`、`BorrowedPageCache.lookup`（`store` 为同步方法）以及 `BorrowedSession` 的执行方法均为 Kotlin `suspend` 函数，面向 Kotlin 协程调用方设计；从纯 Java 直接调用会暴露 `Continuation` 参数，不建议在纯 Java 代码里直接实现异步端口。
 
 ---
 
-## 8. 本地构建与测试
+## 8. 从 1.0.0 迁移到 2.0.0
+
+`2.0.0` 引入了强制来源归属与最小权限凭据视图，升级时需同步调整以下 5 处签名：
+
+| 变更点 | 1.0.0 | 2.0.0 |
+|---|---|---|
+| 引擎配置 | 无来源字段 | **必填** `borrowSource = BorrowSource.SHAFT_GITHUB_RELEASE`（或 `BorrowSource.of("...")`） |
+| `AccountDispatcher` | `dispatch(requesterUid: Long, requestId: String?)` | `dispatch(request: DispatchRequest)`（含 `requesterUid` / `requestId` / `source`） |
+| `BorrowedPageCache` | `lookup(requestId: String?)` | `lookup(requestId: String?, source: BorrowSource)` |
+| 请求回调参数 | `request { account: BorrowedAccount<A> -> ... }` | `request { access: BorrowedAccess -> ... }`（`executeFirstPage` / `executeNextPage` / `executeWithRefresh`） |
+| 观测事件 | `FetchStarted` / `FetchCompleted` / `PaidRequestIdRejected` / `CachedCursorBorrowStarted` 无 `source` | 以上 4 个 `SessionEvent` 新增 `val source: BorrowSource` |
+
+---
+
+## 9. 本地构建与测试
 
 ```bash
 ./gradlew test
