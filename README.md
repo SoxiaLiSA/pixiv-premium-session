@@ -1,0 +1,376 @@
+# pixiv-premium-session
+
+[![](https://jitpack.io/v/SoxiaLiSA/pixiv-premium-session.svg)](https://jitpack.io/#SoxiaLiSA/pixiv-premium-session)
+
+纯 JVM Kotlin 借号会话管理库，从 [Pixiv-Shaft](https://github.com/SoxiaLiSA/Pixiv-Shaft) 生产环境抽离，用于管理「借用第三方高权限账号完成检索与翻页」过程中的核心状态与并发问题：
+
+- 账号派发、缓存游标延迟借号（含 HTTP 409 重放窗口过期换新 `requestId`）
+- 主动续期（服务端标记过期 / 本地过期窗口到期）与被动续期（上游返回 token 失效后刷新并重试一次）
+- OAuth 刷新轮转后的 `NonCancellable` 持久化前置校验（落盘失败则拒绝继续，避免刷新后新 token 丢失）
+- 进程级 FIFO 串行租约（外层协程取消时仍等待在途阻塞刷新与落盘退出后再释放信号量）
+- 有界时间预算的传输层重试（仅重试幂等请求，不重放 `requestId == null` 与 TLS 失败）
+- 会员状态归属校验（避免 OAuth 响应缺省 `is_premium` 时把付费账号误降级）
+
+模块基于 `java-library` + `org.jetbrains.kotlin.jvm`（编译输出 **JVM 11 字节码**，开启 `explicitApi()`），**不依赖 Android SDK、OkHttp、Retrofit、Gson、MMKV、Timber 或 Hilt**。生成的 POM 运行时依赖仅包含 `kotlinx-coroutines-core-jvm` 与 `kotlin-stdlib`，内置 `META-INF/proguard/pixiv-premium-session.pro`（无反射、无序列化框架，无需额外 keep 规则）。
+
+---
+
+## 1. 引入方式
+
+### settings.gradle.kts
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        mavenCentral()
+        maven("https://jitpack.io")
+    }
+}
+```
+
+### build.gradle.kts
+
+```kotlin
+dependencies {
+    implementation("com.github.SoxiaLiSA:pixiv-premium-session:1.0.0")
+}
+```
+
+> 包名：`ceui.pixiv.nana7mi.session`（保持与既有接入方源码兼容）。  
+> 最低要求：JVM 11+ / Android `minSdk 21+`（需 Kotlin Coroutines 环境）。
+
+---
+
+## 2. 核心概念与生命周期
+
+接入前只需要明确两个作用域：
+
+1. **`Nana7miSessionEngine<A>`（进程级 / 单例）**
+   - 构造过程不做任何 I/O，不启线程、不启协程，可直接放在 DI `@Singleton` 中。
+   - 内部持有一个进程级 `SerialExecutionCoordinator`（FIFO `Semaphore(1)`）和一个 `NetworkRetryExecutor`，供它创建的所有会话共享。
+   - 实现 `AutoCloseable`：调用 `close()` 后，再调 `newSession()` 会抛出 `SessionEngineClosedException`，存量会话的新借号请求会直接返回 `AcquireResult.Closed`；已在途的 `NonCancellable` 落盘会自然完成。**进程级引擎不要在单次搜索结束后关闭。**
+2. **`BorrowedSession<A>`（单次搜索 / 单套翻页游标级别）**
+   - 每次发起新的首屏请求时，必须通过 `engine.newSession()` 创建新实例。
+   - 原因：如果上一轮搜索被取消得较晚，旧协程的延迟回写只会作用在旧 `BorrowedSession` 上，不会污染新一轮搜索的 `next_url` 翻页上下文。
+
+---
+
+## 3. 配置项一览（必填 4 项 + 可选 9 项）
+
+`Nana7miSessionEngine.create<A> { ... }`（或 `Nana7miSessionConfig.builder<A>()`）配置字段全部来自 `ceui.pixiv.nana7mi.session.Nana7miSessionConfig`：
+
+| 字段 | 是否必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `dispatcher` | **必填** | 无 | `AccountDispatcher<A>`：向后端借号，必须把 HTTP/网络/解析异常映射为 `AcquireResult<A>` |
+| `tokenRefresher` | **必填** | 无 | `AccountTokenRefresher`：用借来账号的 `refreshToken` 独立刷新，**严禁修改宿主当前登录态** |
+| `payloadUpdater` | **必填** | 无 | `AccountPayloadUpdater<A>`：把刷新后的新 token 与会员判定合并回宿主账号对象 `A` |
+| `reportStore` | **必填** | 无 | `AccountReportStore<A>`：持久化刷新后的新账号或吊销的 refresh token，并尝试上报后端 |
+| `authFailureClassifier` | 可选 | `AuthFailureClassifier.NEVER` | 识别上游接口「access token 过期」错误。**不配置则不会触发请求失败后的被动刷新重试** |
+| `accessPolicy` | 可选 | `SessionAccessPolicy.ALWAYS_ALLOWED` | 借号前门禁（例如渠道隔离：返回 `AccessDecision.Denied(reason)` 直接短路，不发任何网络请求） |
+| `retryPolicy` | 可选 | `NetworkRetryPolicy.DEFAULT` | 默认总预算 `15_000ms`、重试延迟 `250ms`、最小剩余窗口 `1_000ms`、`maxRetries = 1` |
+| `transportFailureClassifier` | 可选 | `TransportFailureClassifier.DEFAULT` | 识别可重试传输错误（超时/DNS/建连/Socket/Cronet/IO）；TLS 与取消默认不重试 |
+| `requestIdGenerator` | 可选 | `RequestIdGenerator.UUID` | 生成贯穿缓存查询、借号派发与埋点的幂等 `requestId` |
+| `clock` | 可选 | `SessionClock.SYSTEM` | 墙钟（token 过期判定）+ 单调时钟（重试预算、串行等待耗时） |
+| `observer` | 可选 | `SessionObserver.NO_OP` | 仅含元数据的结构化事件回调，可用 `SessionObserver.composite(...)` 组合多个观察者 |
+| `tokenValidDurationMs` | 可选 | `55 * 60_000L`（55 分钟） | 本地刷新后重新计算的过期窗口，必须 `> 0` |
+| `ioDispatcher` | 可选 | `Dispatchers.IO` | `ExecutionLease.guarded` 执行借号与 OAuth 刷新的调度器 |
+
+---
+
+## 4. 完整接入示例（Kotlin）
+
+示例中的 `MyAccountDto` 代表宿主自己的完整账号模型（需要原样回传给后端，框架不会解析它内部字段）。
+
+### 4.1 装配进程级引擎
+
+```kotlin
+import ceui.pixiv.nana7mi.session.AccessDecision
+import ceui.pixiv.nana7mi.session.AccountDispatcher
+import ceui.pixiv.nana7mi.session.AccountPayloadUpdater
+import ceui.pixiv.nana7mi.session.AccountReportStore
+import ceui.pixiv.nana7mi.session.AccountTokenRefresher
+import ceui.pixiv.nana7mi.session.AcquireResult
+import ceui.pixiv.nana7mi.session.AuthFailureClassifier
+import ceui.pixiv.nana7mi.session.BorrowedAccount
+import ceui.pixiv.nana7mi.session.MembershipPolicy
+import ceui.pixiv.nana7mi.session.Nana7miSessionEngine
+import ceui.pixiv.nana7mi.session.RateLimitInfo
+import ceui.pixiv.nana7mi.session.RefreshedTokens
+import ceui.pixiv.nana7mi.session.SessionAccessPolicy
+import ceui.pixiv.nana7mi.session.SessionObserver
+import ceui.pixiv.nana7mi.session.TokenRefreshOutcome
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+
+data class MyAccountDto(
+    val uid: Long,
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresIn: Int,
+    val isPremium: Boolean?,
+)
+
+fun createEngine(
+    durableOutbox: AccountReportStore<MyAccountDto>,
+    isFeatureEnabled: () -> Boolean,
+    loggerObserver: SessionObserver,
+    quotaObserver: SessionObserver,
+): Nana7miSessionEngine<MyAccountDto> = Nana7miSessionEngine.create {
+
+    // 1. 借号派发端口：将后端响应映射为 AcquireResult，不要吞掉 CancellationException
+    dispatcher = AccountDispatcher { requesterUid, requestId ->
+        if (requesterUid <= 0L) return@AccountDispatcher AcquireResult.InvalidRequest
+        try {
+            val resp = backendApi.dispatch(requesterUid, requestId)
+            when (resp.httpCode) {
+                200 -> {
+                    val dto = resp.account ?: return@AccountDispatcher AcquireResult.InvalidResponse()
+                    if (dto.isPremium == false) {
+                        return@AccountDispatcher AcquireResult.NotPremium(uid = dto.uid, payload = dto)
+                    }
+                    AcquireResult.Success(
+                        BorrowedAccount.create(dto) {
+                            uid = dto.uid
+                            accessToken = dto.accessToken
+                            refreshToken = dto.refreshToken
+                            updatedAtMs = resp.updatedAtMs
+                            expiresAtMs = resp.expiresAtMs
+                            expired = resp.expired
+                            isPremium = dto.isPremium
+                        },
+                    )
+                }
+                404 -> AcquireResult.NoAccount
+                429 -> AcquireResult.RateLimited(
+                    RateLimitInfo.create {
+                        retryAfterSeconds = resp.retryAfterSeconds
+                        scope = resp.scope
+                        resetsAtMs = resp.resetsAtMs
+                        serverTimeMs = resp.serverTimeMs
+                    },
+                )
+                else -> AcquireResult.HttpFailure(resp.httpCode)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (io: IOException) {
+            AcquireResult.NetworkFailure(io)
+        } catch (e: Exception) {
+            AcquireResult.InvalidResponse(e)
+        }
+    }
+
+    // 2. OAuth 刷新端口：仅刷新借来账号，不能改写宿主当前登录态
+    tokenRefresher = AccountTokenRefresher { _, refreshToken ->
+        try {
+            val oauth = oauthClient.refreshWithoutTouchingLogin(refreshToken)
+            TokenRefreshOutcome.Success(
+                RefreshedTokens.create {
+                    accessToken = oauth.accessToken
+                    this.refreshToken = oauth.refreshToken
+                    expiresInSeconds = oauth.expiresIn
+                    reportedUid = oauth.userId          // 若响应不含 uid 传 null
+                    reportedIsPremium = oauth.isPremium // 若响应不含会员标记传 null
+                },
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: InvalidGrantException) {
+            TokenRefreshOutcome.InvalidRefreshToken(e)
+        } catch (e: Exception) {
+            TokenRefreshOutcome.Failed(e)
+        }
+    }
+
+    // 3. 载荷合并端口：attributedPremium 已经过 MembershipPolicy.attribute(reportedUid, uid, reportedIsPremium) 校验
+    payloadUpdater = AccountPayloadUpdater { previous, tokens, attributedPremium ->
+        previous.copy(
+            accessToken = tokens.accessToken,
+            refreshToken = tokens.refreshToken,
+            expiresIn = tokens.expiresInSeconds,
+            isPremium = MembershipPolicy.merge(previous.isPremium, attributedPremium),
+        )
+    }
+
+    // 4. 持久化上报端口：生产环境必须使用磁盘持久化 Outbox（见第 6 节说明）
+    reportStore = durableOutbox
+
+    // 5. 被动刷新触发条件：只对「access token 过期」返回 true，不要把普通 400/403 误判进来
+    authFailureClassifier = AuthFailureClassifier { error ->
+        isUpstreamAccessTokenExpired(error)
+    }
+
+    // 6. 可选：构建渠道或运行时门禁
+    accessPolicy = SessionAccessPolicy {
+        if (isFeatureEnabled()) AccessDecision.Allowed
+        else AccessDecision.Denied("disabled")
+    }
+
+    // 7. 可选：事件观测（每个 observer 异常相互隔离，不会打断主流程）
+    observer = SessionObserver.composite(loggerObserver, quotaObserver)
+}
+```
+
+### 4.2 首屏与翻页编排
+
+```kotlin
+import ceui.pixiv.nana7mi.session.BorrowedPageCache
+import ceui.pixiv.nana7mi.session.BorrowedSession
+import ceui.pixiv.nana7mi.session.FirstPageHooks
+import ceui.pixiv.nana7mi.session.NextPageHooks
+import ceui.pixiv.nana7mi.session.PaginationEndReason
+import ceui.pixiv.nana7mi.session.executeFirstPage
+import ceui.pixiv.nana7mi.session.executeNextPage
+
+class SearchRepository(
+    private val engine: Nana7miSessionEngine<MyAccountDto>,
+) {
+    @Volatile
+    private var session: BorrowedSession<MyAccountDto> = engine.newSession()
+
+    suspend fun loadFirstPage(
+        requesterUid: Long,
+        query: String,
+        pageCache: BorrowedPageCache<SearchPage>?,
+        hooks: FirstPageHooks = FirstPageHooks.NONE,
+    ): SearchPage {
+        val currentSession = engine.newSession()
+        session = currentSession
+
+        return currentSession.executeFirstPage {
+            this.requesterUid = requesterUid
+            idempotencyEnabled = true
+            serialStage = "illust_first"
+            requestStage = "official_search"
+            cache = pageCache
+            this.hooks = hooks
+            describeSuccess { page -> "count=${page.items.size} has_next=${page.nextUrl != null}" }
+            postProcess { page -> enrichLocalBookmarkState(page) }
+
+            // 仅在借号失败、被门禁拒绝、引擎已关闭，或首屏内借号续期失败时触发。
+            // 注意：执行 fallback 时进程级串行锁已经释放，不会阻塞其他借号请求。
+            fallback { reason ->
+                upstreamApi.searchPreview(query, fallbackCode = reason.code)
+            }
+
+            // account.authorizationHeader() 返回 "Bearer ${account.accessToken}"
+            request { account ->
+                upstreamApi.searchOfficial(account.authorizationHeader(), query)
+            }
+        }
+    }
+
+    suspend fun loadNextPage(
+        requesterUid: Long,
+        nextUrl: String,
+        pageCache: BorrowedPageCache<SearchPage>?,
+        hooks: NextPageHooks = NextPageHooks.NONE,
+    ): SearchPage = session.executeNextPage {
+        this.requesterUid = requesterUid
+        idempotencyEnabled = true
+        serialStage = "illust_next"
+        requestStage = "official_next"
+        cache = pageCache
+        this.hooks = hooks
+        describeSuccess { page -> "count=${page.items.size} has_next=${page.nextUrl != null}" }
+        postProcess { page -> enrichLocalBookmarkState(page) }
+
+        // 当首屏走的是 fallback（会话仍停留在 Idle）时，翻页走调用方自己的会话
+        directRequest {
+            upstreamApi.nextPageWithOwnToken(nextUrl)
+        }
+
+        // 注意：endPagination 是非挂起回调 (PaginationEndReason) -> T。
+        // 借号游标无法用非会员账号续翻，遇到 ALREADY_LOST 或 RENEWAL_FAILED 时直接返回空末页终止翻页。
+        endPagination { _: PaginationEndReason ->
+            SearchPage.emptyTerminal()
+        }
+
+        request { account ->
+            upstreamApi.nextPageOfficial(account.authorizationHeader(), nextUrl)
+        }
+    }
+}
+```
+
+---
+
+## 5. 会话状态机与关键行为语义
+
+`BorrowedSession<A>` 通过 `state` 与只读 `stateFlow: StateFlow<BorrowedSessionState<A>>` 暴露 4 种互斥状态：
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> CachedCursor: 首屏命中缓存（markCursorFromCache，原子 CAS）
+    Idle --> Active: acquireReady 成功拿到可用借用账号
+    Idle --> Idle: 首屏借号失败（回退到 fallback，保持 Idle）
+    CachedCursor --> Active: 翻页缓存未命中 -> acquireForCachedCursor 成功
+    CachedCursor --> Lost: 翻页延迟借号失败 -> endPagination(RENEWAL_FAILED)
+    Active --> Active: 主动或被动 token 续期成功
+    Active --> Lost: 续期失败 / 会员失效 / 再次 acquireReady 失败
+    Lost --> [*]
+```
+
+关键运行时不变量：
+
+1. **`Lost` 不可逆**：一旦进入 `Lost`，后续任何 `acquireReady` / `acquireForCachedCursor` / `executeWithRefresh` 都不会把状态改回 `Active` 或 `CachedCursor`；`executeNextPage` 会直接走 `endPagination(PaginationEndReason.ALREADY_LOST)`，绝不用调用方自己的非会员 token 去请求高权限游标。
+2. **首屏前置门禁优先于缓存**：如果引擎已关闭、会话已 `Lost` 或 `accessPolicy` 拒绝，`executeFirstPage` 会直接走 `fallback`，**不会**触发 `cache.lookup` 或申请串行锁。
+3. **缓存命中与延迟借号（409 协议）**：
+   - 首屏命中 `cache` 时，框架调用 `markCursorFromCache(paidRequestId, idempotencyEnabled)` 进入 `CachedCursor`（不消耗串行锁、不借号）。
+   - 翻页若缓存未命中，`executeNextPage` 在串行锁内调用 `acquireForCachedCursor`：先拿首屏已扣费的 `paidRequestId` 去借号（避免重复扣额度）；若后端返回 `AcquireResult.HttpFailure(409)`（重放窗口已过期），框架发出 `SessionEvent.PaidRequestIdRejected` 并用 `requestIdGenerator.nextId()` 自动重试一次。
+   - 若 `idempotencyEnabled == true` 且 `paidRequestId` 为空或空白，`CachedCursor` 构造直接抛 `IllegalArgumentException`。
+4. **哪些错误走 `fallback` / `endPagination`，哪些直接抛给调用方**：
+   - 只有借号失败（`AcquireResult.Failure` / 返回过期且不可用）或 `BorrowedAccountUnavailableException`（续期失败、会员失效、缓存游标借号失败）会触发 `fallback`（首屏）或 `endPagination`（翻页）。
+   - 上游业务接口本身的异常（例如上游 500、重试耗尽后的网络超时、响应解析错误）**不会被框架吞掉**，会原样抛给调用方处理。
+   - `CancellationException` 与 JVM `Error` 在所有路径（含缓存、观察者、重试、报告存储）一律透传。
+5. **串行锁防早释与防队头阻塞**：
+   - `SerialExecutionCoordinator.run` 使用 FIFO `Semaphore(1)`，其内部 `ExecutionLease.guarded` 维护引用计数并在 `ioDispatcher` 上执行借号/刷新。即使外层协程被取消，信号量也要等阻塞式 OAuth 刷新与 `NonCancellable` 持久化真正退出后才会归还给下一个等待者。
+   - 首屏决定走 `fallback`、或翻页发现处于 `Idle` 决定走 `directRequest` 时，都会先退出 `serialCoordinator.run` 释放信号量，再执行自有账号请求。
+6. **缓存与观察者故障隔离**：
+   - `BorrowedPageCache.lookup` / `store` 抛出的 `Exception` 会被捕获并上报 `SessionEvent.CacheOperationFailed`，按未命中 / 跳过回写降级，不会导致主请求失败；`store` 仅在真实借号请求成功后调用，绝不把 `fallback` 或 `directRequest` 的结果写入借号缓存。
+   - `SessionObserver.onEvent` 抛出的 `Exception` 被 `SafeSessionObserver` 与 `SessionObserver.composite` 隔离，不影响状态机与返回结果。
+7. **有界重试规则（`NetworkRetryExecutor`）**：
+   - 预算按单调时钟从第 1 次尝试开始计算：`remainingMs = totalBudgetMs - elapsedMs - retryDelayMs`。若 `remainingMs <= 0` 或 `< minRetryWindowMs`，不再重试。
+   - 重试尝试本身受 `withTimeoutOrNull(remainingMs)` 约束；若内部预算超时，会抛出/返回**第 1 次尝试的原始错误**，而外部协程取消则正常抛出 `CancellationException`。
+   - `requestId == null` 时，`acquireReady` **不会**经过重试器，防止旧版无幂等后端被重复扣减借号额度。
+
+---
+
+## 6. 生产接入避坑清单
+
+1. **不要在生产客户端直接用 `InMemoryAccountReportStore`**
+   - `InMemoryAccountReportStore` 是给单元测试、原型验证或自带 `onDeliver` 的服务端脚本准备的内存实现（吊销 token 仅存小写 SHA-256 十六进制摘要）。
+   - 移动端生产环境必须实现真正的持久化 Outbox：`persistOnline` 必须同步落盘成功才返回 `true`，`attemptOnline` 发起一次即时上报，网络失败返回 `ReportDeliveryOutcome.QUEUED` 由后台队列重试。
+   - 框架在 OAuth 刷新成功后会在 `NonCancellable` 中先调 `persistOnline`，如果返回 `false`（或抛异常），续期会直接失败而不放行，避免刷新轮转后的唯一有效 `refreshToken` 丢失。
+2. **后端鉴权要支持借号方跨 `uid` 上报**
+   - 当客户端启用登录态 Bearer 鉴权时，借号方刷新借来的账号后调用上报接口，请求头携带的是**借号方**的令牌，请求体里的 `uid` 是**被借账号**。
+   - 后端不能在这类路由上简单做 `body.uid === principal.uid` 一刀切，而应校验「`principal.uid` 确实借过该 `uid`」，并对跨 `uid` 上报忽略借号方提交的会员新鲜度声明。
+3. **不要忘记配置 `authFailureClassifier`**
+   - 默认值为 `AuthFailureClassifier.NEVER`。如果不配置，本地未满 55 分钟但上游提前失效的 access token 不会触发被动刷新重试。
+   - 若基于 OkHttp/Retrofit 的 `HttpException` 读取 `errorBody()?.string()`，注意 `errorBody` 流只能消费一次，且匹配条件必须精确到 OAuth token 过期文案，不要把所有 HTTP 400 都判为过期。
+4. **凭据脱敏边界**
+   - `BorrowedAccount.toString()`、`RefreshedTokens.toString()` 会把 token 替换为 `<redacted>`，`SessionEvent` 所有事件均不含原始 token 或完整账号对象。
+   - 但你的 `payload: A` 若是 Kotlin `data class`，请勿在宿主日志里直接打印 `account.payload` 或 `toString()` 暴露原始 token。
+
+---
+
+## 7. Java 互操作范围说明
+
+本库以 **Kotlin Coroutines 为主入口**：
+
+- **纯 Java 可直接流式使用的部分**：不可变配置与值对象及其 Builder / 工厂方法（`NetworkRetryPolicy.builder()`、`BorrowedAccount.builder(payload)`、`RateLimitInfo.builder()`、`RefreshedTokens.builder()`、`Nana7miSessionConfig.builder()`、`Nana7miSessionEngine` 构造与 `try-with-resources` 关闭、`MembershipPolicy.attribute` / `merge`、`SessionObserver.composite`、`InMemoryAccountReportStore`）。验证见 `src/test/java/ceui/pixiv/nana7mi/session/JavaInteropTest.java`。
+- **需要 Kotlin 协程的部分**：`AccountDispatcher.dispatch`、`AccountTokenRefresher.refresh`、`AccountReportStore.*`、`BorrowedPageCache.lookup` 以及 `BorrowedSession` 的执行方法均为 Kotlin `suspend` 函数，面向 Kotlin 协程调用方设计；从纯 Java 直接调用会暴露 `Continuation` 参数，不建议在纯 Java 代码里直接实现异步端口。
+
+---
+
+## 8. 本地构建与测试
+
+```bash
+./gradlew test
+./gradlew publishToMavenLocal
+```
+
+## License
+
+MIT
