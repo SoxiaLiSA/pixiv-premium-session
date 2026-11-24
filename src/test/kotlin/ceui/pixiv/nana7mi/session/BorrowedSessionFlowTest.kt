@@ -20,6 +20,7 @@ class BorrowedSessionFlowTest {
     private class OAuthExpiredException : RuntimeException("oauth expired")
 
     private fun buildEngine(
+        borrowSource: BorrowSource = BorrowSource.SHAFT_GITHUB_RELEASE,
         clock: FakeSessionClock = FakeSessionClock(),
         reportStore: AccountReportStore<TestPayload> = FakeAccountReportStore(),
         observer: SessionObserver = SessionObserver.NO_OP,
@@ -33,6 +34,7 @@ class BorrowedSessionFlowTest {
     ): Nana7miSessionEngine<TestPayload> {
         val idx = AtomicInteger(0)
         return Nana7miSessionEngine.create {
+            this.borrowSource = borrowSource
             this.dispatcher = dispatcher
             this.tokenRefresher = refresher
             this.payloadUpdater = TestPayloadUpdater
@@ -52,14 +54,14 @@ class BorrowedSessionFlowTest {
         var dispatchCalls = 0
         val trace = mutableListOf<String>()
         val engine = buildEngine(
-            dispatcher = { _, _ ->
+            dispatcher = { _ ->
                 dispatchCalls++
                 AcquireResult.NoAccount
             },
         )
         val session = engine.newSession()
         val pageCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String {
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String {
                 trace.add("cache_lookup:$requestId")
                 return "raw-cached"
             }
@@ -120,15 +122,15 @@ class BorrowedSessionFlowTest {
         val storedPages = mutableListOf<String>()
         val seenIds = mutableListOf<String?>()
         val engine = buildEngine(
-            dispatcher = { _, reqId ->
-                seenIds.add("dispatch:$reqId")
+            dispatcher = { req ->
+                seenIds.add("dispatch:${req.requestId}:${req.source.id}")
                 AcquireResult.Success(account)
             },
         )
         val session = engine.newSession()
         val pageCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String? {
-                seenIds.add("lookup:$requestId")
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String? {
+                seenIds.add("lookup:$requestId:${source.id}")
                 return null
             }
 
@@ -156,13 +158,17 @@ class BorrowedSessionFlowTest {
             hooks = flowHooks
             postProcess { "$it+viewer" }
             fallback { error("unexpected fallback") }
-            request { acc -> "raw-from-${acc.uid}" }
+            request { access -> "raw-from-${access.uid}" }
         }
 
         assertEquals("raw-from-102+viewer", page)
         assertEquals(listOf("raw-from-102"), storedPages)
         assertEquals(
-            listOf("lookup:req-first", "dispatch:req-first", "hook:102:req-first"),
+            listOf(
+                "lookup:req-first:shaft-github-release",
+                "dispatch:req-first:shaft-github-release",
+                "hook:102:req-first",
+            ),
             seenIds,
         )
         assertEquals(BorrowedSessionState.Active(account), session.state)
@@ -171,7 +177,7 @@ class BorrowedSessionFlowTest {
     @Test
     fun `first page borrow failure falls back with typed FallbackReason and keeps session Idle`() = runTest {
         val trace = mutableListOf<String>()
-        val engine = buildEngine(dispatcher = { _, _ -> AcquireResult.NoAccount })
+        val engine = buildEngine(dispatcher = { _ -> AcquireResult.NoAccount })
         val session = engine.newSession()
         val flowHooks = object : FirstPageHooks {
             override fun onFallback(reason: FallbackReason) {
@@ -216,7 +222,7 @@ class BorrowedSessionFlowTest {
         val stale = testBorrowedAccount(uid = 102L, refreshToken = null, updatedAtMs = 0L, expiresAtMs = 0L)
         val engine = buildEngine(
             clock = clock,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
         )
         val session = engine.newSession()
         var capturedReason: FallbackReason? = null
@@ -242,8 +248,8 @@ class BorrowedSessionFlowTest {
         val account = testBorrowedAccount(uid = 300L)
         val engine = buildEngine(
             requestIds = listOf("paid-first", "next-page-req", "fresh-after-409"),
-            dispatcher = { _, reqId ->
-                seenDispatchIds.add(reqId)
+            dispatcher = { req ->
+                seenDispatchIds.add(req.requestId)
                 if (seenDispatchIds.size == 1) AcquireResult.HttpFailure(409)
                 else AcquireResult.Success(account)
             },
@@ -251,7 +257,7 @@ class BorrowedSessionFlowTest {
         val session = engine.newSession()
 
         val firstCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String = "cached-p1"
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String = "cached-p1"
             override fun store(page: String) {}
         }
         val page1: String = session.executeFirstPage {
@@ -267,7 +273,7 @@ class BorrowedSessionFlowTest {
         val nextStored = mutableListOf<String>()
         var hookEventId: String? = null
         val nextCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String? {
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String? {
                 assertEquals("next-page-req", requestId)
                 return null
             }
@@ -310,7 +316,7 @@ class BorrowedSessionFlowTest {
         val stale = testBorrowedAccount(uid = 102L, refreshToken = null, updatedAtMs = 0L, expiresAtMs = 0L)
         val engine = buildEngine(
             clock = clock,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
         )
         val session = engine.newSession()
         session.executeFirstPage {
@@ -326,7 +332,7 @@ class BorrowedSessionFlowTest {
             requesterUid = 1L
             idempotencyEnabled = false
             cache = object : BorrowedPageCache<String> {
-                override suspend fun lookup(requestId: String?): String = error("must not touch cache")
+                override suspend fun lookup(requestId: String?, source: BorrowSource): String = error("must not touch cache")
                 override fun store(page: String) {}
             }
             directRequest { error("must not call directRequest") }
@@ -343,7 +349,7 @@ class BorrowedSessionFlowTest {
 
     @Test
     fun `failed handoff on CachedCursor transitions session to Lost and ends pagination`() = runTest {
-        val engine = buildEngine(dispatcher = { _, _ -> AcquireResult.NoAccount })
+        val engine = buildEngine(dispatcher = { _ -> AcquireResult.NoAccount })
         val session = engine.newSession()
         session.markCursorFromCache(paidRequestId = "paid-1", requestIdRequired = true)
 
@@ -383,8 +389,8 @@ class BorrowedSessionFlowTest {
         var lookupId: String? = "unset"
         var dispatchId: String? = "unset"
         val engine = buildEngine(
-            dispatcher = { _, reqId ->
-                dispatchId = reqId
+            dispatcher = { req ->
+                dispatchId = req.requestId
                 AcquireResult.Success(account)
             },
         )
@@ -394,7 +400,7 @@ class BorrowedSessionFlowTest {
             requesterUid = 1L
             idempotencyEnabled = false
             cache = object : BorrowedPageCache<String> {
-                override suspend fun lookup(requestId: String?): String? {
+                override suspend fun lookup(requestId: String?, source: BorrowSource): String? {
                     lookupId = requestId
                     return null
                 }
@@ -415,11 +421,11 @@ class BorrowedSessionFlowTest {
         val account = testBorrowedAccount(uid = 102L)
         val engine = buildEngine(
             observer = observer,
-            dispatcher = { _, _ -> AcquireResult.Success(account) },
+            dispatcher = { _ -> AcquireResult.Success(account) },
         )
         val session = engine.newSession()
         val brokenCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String? =
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String? =
                 throw IllegalStateException("cache lookup exploded")
 
             override fun store(page: String) {
@@ -447,11 +453,11 @@ class BorrowedSessionFlowTest {
         val account = testBorrowedAccount(uid = 102L)
         val engine = buildEngine(
             observer = observer,
-            dispatcher = { _, _ -> AcquireResult.Success(account) },
+            dispatcher = { _ -> AcquireResult.Success(account) },
         )
         val session = engine.newSession()
         val ioBrokenCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String? = throw IOException("cache network down")
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String? = throw IOException("cache network down")
             override fun store(page: String) = throw IOException("cache disk full")
         }
 
@@ -472,7 +478,7 @@ class BorrowedSessionFlowTest {
     fun `closed engine and denied access policy skip cache lookup before falling back`() = runTest {
         var cacheLookups = 0
         val spyCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?): String {
+            override suspend fun lookup(requestId: String?, source: BorrowSource): String {
                 cacheLookups++
                 return "should-not-hit"
             }
@@ -482,7 +488,8 @@ class BorrowedSessionFlowTest {
 
         // 1) Denied access policy skips cache on first page
         val deniedEngine = Nana7miSessionEngine.create<TestPayload> {
-            dispatcher = AccountDispatcher { _, _ -> error("must not dispatch") }
+            borrowSource = BorrowSource.SHAFT_GOOGLE_RELEASE
+            dispatcher = AccountDispatcher { error("must not dispatch") }
             tokenRefresher = AccountTokenRefresher { _, _ -> error("must not refresh") }
             payloadUpdater = TestPayloadUpdater
             reportStore = FakeAccountReportStore()
@@ -499,7 +506,7 @@ class BorrowedSessionFlowTest {
         assertEquals(0, cacheLookups)
 
         // 2) Closed engine skips cache on first page and cached-cursor pagination
-        val closableEngine = buildEngine(dispatcher = { _, _ -> error("must not dispatch") })
+        val closableEngine = buildEngine(dispatcher = { _ -> error("must not dispatch") })
         val firstSession = closableEngine.newSession()
         val cachedSession = closableEngine.newSession().apply {
             markCursorFromCache(paidRequestId = "paid-1", requestIdRequired = true)
@@ -540,7 +547,7 @@ class BorrowedSessionFlowTest {
         val account = testBorrowedAccount(uid = 200L)
         val dispatchCount = AtomicInteger(0)
         val engine = buildEngine(
-            dispatcher = { _, _ ->
+            dispatcher = { _ ->
                 if (dispatchCount.incrementAndGet() == 1) AcquireResult.NoAccount
                 else AcquireResult.Success(account)
             },

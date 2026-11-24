@@ -145,29 +145,40 @@ public sealed interface SessionEvent {
 
     public class FetchStarted(
         public val requesterUid: Long,
+        public val source: BorrowSource,
     ) : SessionEvent {
-        override fun equals(other: Any?): Boolean = other is FetchStarted && requesterUid == other.requesterUid
-        override fun hashCode(): Int = requesterUid.hashCode()
-        override fun toString(): String = "FetchStarted(requesterUid=$requesterUid)"
+        override fun equals(other: Any?): Boolean =
+            other is FetchStarted && requesterUid == other.requesterUid && source == other.source
+
+        override fun hashCode(): Int = Objects.hash(requesterUid, source)
+        override fun toString(): String = "FetchStarted(requesterUid=$requesterUid, source=$source)"
     }
 
     public class FetchCompleted(
         public val requesterUid: Long,
         public val outcome: FetchEventOutcome,
+        public val source: BorrowSource,
     ) : SessionEvent {
         override fun equals(other: Any?): Boolean =
-            other is FetchCompleted && requesterUid == other.requesterUid && outcome == other.outcome
+            other is FetchCompleted &&
+                requesterUid == other.requesterUid &&
+                outcome == other.outcome &&
+                source == other.source
 
-        override fun hashCode(): Int = Objects.hash(requesterUid, outcome)
-        override fun toString(): String = "FetchCompleted(requesterUid=$requesterUid, outcome=$outcome)"
+        override fun hashCode(): Int = Objects.hash(requesterUid, outcome, source)
+        override fun toString(): String =
+            "FetchCompleted(requesterUid=$requesterUid, outcome=$outcome, source=$source)"
     }
 
     public class PaidRequestIdRejected(
         public val requesterUid: Long,
+        public val source: BorrowSource,
     ) : SessionEvent {
-        override fun equals(other: Any?): Boolean = other is PaidRequestIdRejected && requesterUid == other.requesterUid
-        override fun hashCode(): Int = requesterUid.hashCode()
-        override fun toString(): String = "PaidRequestIdRejected(requesterUid=$requesterUid)"
+        override fun equals(other: Any?): Boolean =
+            other is PaidRequestIdRejected && requesterUid == other.requesterUid && source == other.source
+
+        override fun hashCode(): Int = Objects.hash(requesterUid, source)
+        override fun toString(): String = "PaidRequestIdRejected(requesterUid=$requesterUid, source=$source)"
     }
 
     public class AccountReadyCurrent(
@@ -386,12 +397,17 @@ public sealed interface SessionEvent {
     public class CachedCursorBorrowStarted(
         public val stage: String,
         public val requesterUid: Long,
+        public val source: BorrowSource,
     ) : SessionEvent {
         override fun equals(other: Any?): Boolean =
-            other is CachedCursorBorrowStarted && stage == other.stage && requesterUid == other.requesterUid
+            other is CachedCursorBorrowStarted &&
+                stage == other.stage &&
+                requesterUid == other.requesterUid &&
+                source == other.source
 
-        override fun hashCode(): Int = Objects.hash(stage, requesterUid)
-        override fun toString(): String = "CachedCursorBorrowStarted(stage=$stage, requesterUid=$requesterUid)"
+        override fun hashCode(): Int = Objects.hash(stage, requesterUid, source)
+        override fun toString(): String =
+            "CachedCursorBorrowStarted(stage=$stage, requesterUid=$requesterUid, source=$source)"
     }
 
     public class BorrowedRequestStarted(

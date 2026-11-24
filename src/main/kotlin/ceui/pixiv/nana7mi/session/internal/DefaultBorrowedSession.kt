@@ -2,12 +2,15 @@ package ceui.pixiv.nana7mi.session.internal
 
 import ceui.pixiv.nana7mi.session.AccessDecision
 import ceui.pixiv.nana7mi.session.AcquireResult
+import ceui.pixiv.nana7mi.session.BorrowSource
+import ceui.pixiv.nana7mi.session.BorrowedAccess
 import ceui.pixiv.nana7mi.session.BorrowedAccount
 import ceui.pixiv.nana7mi.session.BorrowedAccountUnavailableException
 import ceui.pixiv.nana7mi.session.BorrowedPageCache
 import ceui.pixiv.nana7mi.session.BorrowedSession
 import ceui.pixiv.nana7mi.session.BorrowedSessionState
 import ceui.pixiv.nana7mi.session.CacheOperation
+import ceui.pixiv.nana7mi.session.DispatchRequest
 import ceui.pixiv.nana7mi.session.ExecutionLease
 import ceui.pixiv.nana7mi.session.FallbackReason
 import ceui.pixiv.nana7mi.session.FetchEventOutcome
@@ -44,6 +47,9 @@ internal class DefaultBorrowedSession<A : Any>(
     private val _stateFlow: MutableStateFlow<BorrowedSessionState<A>> =
         MutableStateFlow(BorrowedSessionState.Idle)
 
+    override val borrowSource: BorrowSource
+        get() = config.borrowSource
+
     override val state: BorrowedSessionState<A>
         get() = _stateFlow.value
 
@@ -63,11 +69,13 @@ internal class DefaultBorrowedSession<A : Any>(
         requesterUid: Long,
         requestId: String?,
     ): AcquireResult<A> {
+        val source = config.borrowSource
         if (isEngineClosed()) {
             observer.emit(
                 SessionEvent.FetchCompleted(
                     requesterUid = requesterUid,
                     outcome = FetchEventOutcome.Closed,
+                    source = source,
                 ),
             )
             return AcquireResult.Closed
@@ -87,28 +95,35 @@ internal class DefaultBorrowedSession<A : Any>(
                     SessionEvent.FetchCompleted(
                         requesterUid = requesterUid,
                         outcome = FetchEventOutcome.Disabled(decision.reason),
+                        source = source,
                     ),
                 )
                 return denied
             }
         }
 
-        observer.emit(SessionEvent.FetchStarted(requesterUid = requesterUid))
+        observer.emit(SessionEvent.FetchStarted(requesterUid = requesterUid, source = source))
+        val dispatchRequest = DispatchRequest.create {
+            this.requesterUid = requesterUid
+            this.requestId = requestId
+            this.source = source
+        }
         val fetched = if (requestId == null) {
             // Legacy backends cannot deduplicate quota consumption, so never replay dispatch.
-            config.dispatcher.dispatch(requesterUid, null)
+            config.dispatcher.dispatch(dispatchRequest)
         } else {
             retryExecutor.executeResult(
                 stage = STAGE_DISPATCH,
                 failureOf = { (it as? AcquireResult.NetworkFailure)?.cause },
             ) {
-                config.dispatcher.dispatch(requesterUid, requestId)
+                config.dispatcher.dispatch(dispatchRequest)
             }
         }
         observer.emit(
             SessionEvent.FetchCompleted(
                 requesterUid = requesterUid,
                 outcome = toFetchOutcome(fetched),
+                source = source,
             ),
         )
 
@@ -143,7 +158,12 @@ internal class DefaultBorrowedSession<A : Any>(
 
         val first = acquireReady(requesterUid = requesterUid, requestId = paidRequestId)
         if (paidRequestId == null || !first.isPaidRequestIdRejected()) return first
-        observer.emit(SessionEvent.PaidRequestIdRejected(requesterUid = requesterUid))
+        observer.emit(
+            SessionEvent.PaidRequestIdRejected(
+                requesterUid = requesterUid,
+                source = config.borrowSource,
+            ),
+        )
         return acquireReady(
             requesterUid = requesterUid,
             requestId = config.requestIdGenerator.nextId(),
@@ -155,7 +175,7 @@ internal class DefaultBorrowedSession<A : Any>(
         lease: ExecutionLease,
         stage: String,
         successDetails: ((T) -> String)?,
-        request: suspend (BorrowedAccount<A>) -> T,
+        request: suspend (BorrowedAccess) -> T,
     ): T {
         if (_stateFlow.value is BorrowedSessionState.Lost) {
             throw BorrowedAccountUnavailableException(
@@ -166,7 +186,7 @@ internal class DefaultBorrowedSession<A : Any>(
         var refreshedForThisPage = false
 
         suspend fun execute(current: BorrowedAccount<A>): T = retryExecutor.execute(stage) {
-            request(current)
+            request(current.toAccess())
         }
 
         suspend fun renewAndExecute(reason: RenewalReason): T {
@@ -391,8 +411,9 @@ internal class DefaultBorrowedSession<A : Any>(
                     is BorrowedSessionState.CachedCursor -> {
                         observer.emit(
                             SessionEvent.CachedCursorBorrowStarted(
-                                request.requestStage,
-                                request.requesterUid,
+                                stage = request.requestStage,
+                                requesterUid = request.requesterUid,
+                                source = config.borrowSource,
                             ),
                         )
                         val handoff = lease.guarded { acquireForCachedCursor(request.requesterUid) }
@@ -462,12 +483,14 @@ internal class DefaultBorrowedSession<A : Any>(
                 SessionEvent.FetchCompleted(
                     requesterUid = requesterUid,
                     outcome = FetchEventOutcome.Closed,
+                    source = config.borrowSource,
                 ),
             )
             is AcquireResult.Disabled -> observer.emit(
                 SessionEvent.FetchCompleted(
                     requesterUid = requesterUid,
                     outcome = FetchEventOutcome.Disabled(failure.reason),
+                    source = config.borrowSource,
                 ),
             )
             else -> Unit
@@ -481,7 +504,7 @@ internal class DefaultBorrowedSession<A : Any>(
     ): T? {
         if (cache == null) return null
         return try {
-            cache.lookup(requestId)
+            cache.lookup(requestId, config.borrowSource)
         } catch (ce: CancellationException) {
             throw ce
         } catch (error: Exception) {

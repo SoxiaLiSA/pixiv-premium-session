@@ -32,7 +32,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.SoxiaLiSA:pixiv-premium-session:1.0.0")
+    implementation("com.github.SoxiaLiSA:pixiv-premium-session:2.0.0")
 }
 ```
 
@@ -55,13 +55,14 @@ dependencies {
 
 ---
 
-## 3. 配置项一览（必填 4 项 + 可选 9 项）
+## 3. 配置项一览（必填 5 项 + 可选 9 项）
 
 `Nana7miSessionEngine.create<A> { ... }`（或 `Nana7miSessionConfig.builder<A>()`）配置字段全部来自 `ceui.pixiv.nana7mi.session.Nana7miSessionConfig`：
 
 | 字段 | 是否必填 | 默认值 | 说明 |
 |---|---|---|---|
-| `dispatcher` | **必填** | 无 | `AccountDispatcher<A>`：向后端借号，必须把 HTTP/网络/解析异常映射为 `AcquireResult<A>` |
+| `borrowSource` | **必填** | 无 | `BorrowSource`：声明借号发起方来源（精确标识 `id` 与归属应用 `app`，如 `BorrowSource.SHAFT_GITHUB_RELEASE`、`BorrowSource.of("pixez")`、`BorrowSource.of("pixiv-viewer-app")`），自动透传至 `AccountDispatcher`、`BorrowedPageCache` 与观测事件 |
+| `dispatcher` | **必填** | 无 | `AccountDispatcher<A>`：接收 `DispatchRequest(requesterUid, requestId, source)` 向后端借号，必须把 HTTP/网络/解析异常映射为 `AcquireResult<A>` |
 | `tokenRefresher` | **必填** | 无 | `AccountTokenRefresher`：用借来账号的 `refreshToken` 独立刷新，**严禁修改宿主当前登录态** |
 | `payloadUpdater` | **必填** | 无 | `AccountPayloadUpdater<A>`：把刷新后的新 token 与会员判定合并回宿主账号对象 `A` |
 | `reportStore` | **必填** | 无 | `AccountReportStore<A>`：持久化刷新后的新账号或吊销的 refresh token，并尝试上报后端 |
@@ -79,7 +80,7 @@ dependencies {
 
 ## 4. 完整接入示例（Kotlin）
 
-示例中的 `MyAccountDto` 代表宿主自己的完整账号模型（需要原样回传给后端，框架不会解析它内部字段）。
+示例中的 `MyTokenPayload` 代表宿主自己的最小化令牌载荷（仅保存借号与刷新必需字段，不包含邮箱、用户名或头像等号主隐私资料）。
 
 ### 4.1 装配进程级引擎
 
@@ -91,6 +92,7 @@ import ceui.pixiv.nana7mi.session.AccountReportStore
 import ceui.pixiv.nana7mi.session.AccountTokenRefresher
 import ceui.pixiv.nana7mi.session.AcquireResult
 import ceui.pixiv.nana7mi.session.AuthFailureClassifier
+import ceui.pixiv.nana7mi.session.BorrowSource
 import ceui.pixiv.nana7mi.session.BorrowedAccount
 import ceui.pixiv.nana7mi.session.MembershipPolicy
 import ceui.pixiv.nana7mi.session.Nana7miSessionEngine
@@ -102,7 +104,8 @@ import ceui.pixiv.nana7mi.session.TokenRefreshOutcome
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 
-data class MyAccountDto(
+// 推荐最小化令牌载荷：仅保留借号与刷新必需字段，不包含邮箱、用户名、昵称或头像等个人资料
+data class MyTokenPayload(
     val uid: Long,
     val accessToken: String,
     val refreshToken: String,
@@ -111,17 +114,25 @@ data class MyAccountDto(
 )
 
 fun createEngine(
-    durableOutbox: AccountReportStore<MyAccountDto>,
+    durableOutbox: AccountReportStore<MyTokenPayload>,
     isFeatureEnabled: () -> Boolean,
     loggerObserver: SessionObserver,
     quotaObserver: SessionObserver,
-): Nana7miSessionEngine<MyAccountDto> = Nana7miSessionEngine.create {
+): Nana7miSessionEngine<MyTokenPayload> = Nana7miSessionEngine.create {
+
+    // 0. 借号源头（必填）：Shaft 各变体统一归属 app="shaft"，第三方 App 填写自身标识（如 pixez / pixiv-viewer-app）
+    borrowSource = BorrowSource.SHAFT_GITHUB_RELEASE // 或 BorrowSource.of("pixez") / BorrowSource.of("pixiv-viewer-app")
 
     // 1. 借号派发端口：将后端响应映射为 AcquireResult，不要吞掉 CancellationException
-    dispatcher = AccountDispatcher { requesterUid, requestId ->
-        if (requesterUid <= 0L) return@AccountDispatcher AcquireResult.InvalidRequest
+    dispatcher = AccountDispatcher { request ->
+        if (request.requesterUid <= 0L) return@AccountDispatcher AcquireResult.InvalidRequest
         try {
-            val resp = backendApi.dispatch(requesterUid, requestId)
+            val resp = backendApi.dispatch(
+                uid = request.requesterUid,
+                requestId = request.requestId,
+                source = request.source.id,
+                app = request.source.app,
+            )
             when (resp.httpCode) {
                 200 -> {
                     val dto = resp.account ?: return@AccountDispatcher AcquireResult.InvalidResponse()
@@ -223,10 +234,10 @@ import ceui.pixiv.nana7mi.session.executeFirstPage
 import ceui.pixiv.nana7mi.session.executeNextPage
 
 class SearchRepository(
-    private val engine: Nana7miSessionEngine<MyAccountDto>,
+    private val engine: Nana7miSessionEngine<MyTokenPayload>,
 ) {
     @Volatile
-    private var session: BorrowedSession<MyAccountDto> = engine.newSession()
+    private var session: BorrowedSession<MyTokenPayload> = engine.newSession()
 
     suspend fun loadFirstPage(
         requesterUid: Long,
@@ -253,9 +264,10 @@ class SearchRepository(
                 upstreamApi.searchPreview(query, fallbackCode = reason.code)
             }
 
-            // account.authorizationHeader() 返回 "Bearer ${account.accessToken}"
-            request { account ->
-                upstreamApi.searchOfficial(account.authorizationHeader(), query)
+            // 业务请求回调仅拿到最小权限的 BorrowedAccess（只含 uid / accessToken / expiresAtMs），
+            // 无法接触 refreshToken 或任何账号资料。
+            request { access ->
+                upstreamApi.searchOfficial(access.authorizationHeader(), query)
             }
         }
     }
@@ -286,8 +298,8 @@ class SearchRepository(
             SearchPage.emptyTerminal()
         }
 
-        request { account ->
-            upstreamApi.nextPageOfficial(account.authorizationHeader(), nextUrl)
+        request { access ->
+            upstreamApi.nextPageOfficial(access.authorizationHeader(), nextUrl)
         }
     }
 }
@@ -349,9 +361,10 @@ stateDiagram-v2
 3. **不要忘记配置 `authFailureClassifier`**
    - 默认值为 `AuthFailureClassifier.NEVER`。如果不配置，本地未满 55 分钟但上游提前失效的 access token 不会触发被动刷新重试。
    - 若基于 OkHttp/Retrofit 的 `HttpException` 读取 `errorBody()?.string()`，注意 `errorBody` 流只能消费一次，且匹配条件必须精确到 OAuth token 过期文案，不要把所有 HTTP 400 都判为过期。
-4. **凭据脱敏边界**
-   - `BorrowedAccount.toString()`、`RefreshedTokens.toString()` 会把 token 替换为 `<redacted>`，`SessionEvent` 所有事件均不含原始 token 或完整账号对象。
-   - 但你的 `payload: A` 若是 Kotlin `data class`，请勿在宿主日志里直接打印 `account.payload` 或 `toString()` 暴露原始 token。
+4. **最小权限与凭据脱敏边界**
+   - 服务端下发借用账号时应只返回 `access_token`、`refresh_token`、`expires_in` 与最小身份校验字段（`uid` / `is_premium`），**不要下发邮箱、用户名、昵称、头像等号主个人信息**；借号方续期回写时由服务端合并回库保留原号主资料。
+   - 业务请求回调 `request { access -> ... }` 仅能看到最小权限的 `BorrowedAccess`（`uid` / `accessToken` / `authorizationHeader()` / `expiresAtMs`），无法读取 `refreshToken` 或宿主 `payload`。
+   - `BorrowedAccess.toString()`、`BorrowedAccount.toString()`、`RefreshedTokens.toString()` 均会把 token 替换为 `<redacted>`，`SessionEvent` 所有事件均不含原始 token 或完整账号对象。
 
 ---
 

@@ -4,11 +4,50 @@ import java.io.IOException
 import java.util.Objects
 
 /**
+ * Minimal credential view handed to upstream request callbacks (`request { access -> ... }`).
+ *
+ * Enforces least-privilege separation: request code receives ONLY the bearer credential and expiry
+ * metadata needed to authorize an upstream API call — never the long-lived `refreshToken` or any
+ * host account profile payload.
+ *
+ * Non-`data` immutable class for binary compatibility and secret redaction in [toString].
+ */
+public class BorrowedAccess private constructor(
+    public val uid: Long,
+    public val accessToken: String,
+    public val expiresAtMs: Long,
+) {
+    /** Formats the standard HTTP Bearer authorization header value for this lease. */
+    public fun authorizationHeader(): String = "Bearer $accessToken"
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BorrowedAccess) return false
+        return uid == other.uid &&
+            accessToken == other.accessToken &&
+            expiresAtMs == other.expiresAtMs
+    }
+
+    override fun hashCode(): Int = Objects.hash(uid, accessToken, expiresAtMs)
+
+    /** Redacts the access token so diagnostic/exception interpolation can never leak credentials. */
+    override fun toString(): String =
+        "BorrowedAccess(uid=$uid, accessToken=<redacted>, expiresAtMs=$expiresAtMs)"
+
+    public companion object {
+        @JvmStatic
+        public fun of(uid: Long, accessToken: String, expiresAtMs: Long): BorrowedAccess =
+            BorrowedAccess(uid = uid, accessToken = accessToken, expiresAtMs = expiresAtMs)
+    }
+}
+
+/**
  * Immutable snapshot of a borrowed account lease managed by [BorrowedSession].
  *
  * The framework operates strictly on [uid], token/expiry metadata, and [isPremium]; host-specific
- * account data travels untouched inside [payload] (for example, a richer OAuth/user DTO that must
- * survive token rotation when reported back to the backend).
+ * renewal payload travels untouched inside [payload] (preferably token-only metadata without PII).
+ * Upstream request lambdas receive only [toAccess] ([BorrowedAccess]), never [refreshToken] or
+ * [payload].
  *
  * Implemented as a non-`data` immutable class with [Builder] / [newBuilder] to preserve binary
  * compatibility across future SDK releases.
@@ -25,6 +64,13 @@ public class BorrowedAccount<out A : Any> private constructor(
 ) {
     /** Formats the standard HTTP Bearer authorization header value for this lease. */
     public fun authorizationHeader(): String = "Bearer $accessToken"
+
+    /** Projects this lease down to a least-privilege [BorrowedAccess] suitable for request lambdas. */
+    public fun toAccess(): BorrowedAccess = BorrowedAccess.of(
+        uid = uid,
+        accessToken = accessToken,
+        expiresAtMs = expiresAtMs,
+    )
 
     /** Returns `true` when [nowWallMs] has reached or passed the local renewal deadline. */
     public fun isLocallyExpired(nowWallMs: Long): Boolean = expiresAtMs <= nowWallMs

@@ -87,7 +87,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
     public val successDetails: ((T) -> String)?,
     public val postProcess: suspend (T) -> T,
     public val fallback: suspend (FallbackReason) -> T,
-    public val request: suspend (BorrowedAccount<A>) -> T,
+    public val request: suspend (BorrowedAccess) -> T,
 ) {
     @Nana7miDsl
     public class Builder<A : Any, T : Any> {
@@ -101,7 +101,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
         private var successDetailsProvider: ((T) -> String)? = null
         private var postProcessor: suspend (T) -> T = { it }
         private var fallbackHandler: (suspend (FallbackReason) -> T)? = null
-        private var requestExecutor: (suspend (BorrowedAccount<A>) -> T)? = null
+        private var requestExecutor: (suspend (BorrowedAccess) -> T)? = null
 
         public fun requesterUid(uid: Long): Builder<A, T> = apply { this.requesterUid = uid }
         public fun idempotencyEnabled(enabled: Boolean): Builder<A, T> = apply { this.idempotencyEnabled = enabled }
@@ -122,7 +122,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
             this.fallbackHandler = handler
         }
 
-        public fun request(executor: suspend (BorrowedAccount<A>) -> T): Builder<A, T> = apply {
+        public fun request(executor: suspend (BorrowedAccess) -> T): Builder<A, T> = apply {
             this.requestExecutor = executor
         }
 
@@ -171,7 +171,7 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
     public val postProcess: suspend (T) -> T,
     public val directRequest: suspend () -> T,
     public val endPagination: (PaginationEndReason) -> T,
-    public val request: suspend (BorrowedAccount<A>) -> T,
+    public val request: suspend (BorrowedAccess) -> T,
 ) {
     @Nana7miDsl
     public class Builder<A : Any, T : Any> {
@@ -186,7 +186,7 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
         private var postProcessor: suspend (T) -> T = { it }
         private var directExecutor: (suspend () -> T)? = null
         private var endPaginationHandler: ((PaginationEndReason) -> T)? = null
-        private var requestExecutor: (suspend (BorrowedAccount<A>) -> T)? = null
+        private var requestExecutor: (suspend (BorrowedAccess) -> T)? = null
 
         public fun requesterUid(uid: Long): Builder<A, T> = apply { this.requesterUid = uid }
         public fun idempotencyEnabled(enabled: Boolean): Builder<A, T> = apply { this.idempotencyEnabled = enabled }
@@ -211,7 +211,7 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
             this.endPaginationHandler = handler
         }
 
-        public fun request(executor: suspend (BorrowedAccount<A>) -> T): Builder<A, T> = apply {
+        public fun request(executor: suspend (BorrowedAccess) -> T): Builder<A, T> = apply {
             this.requestExecutor = executor
         }
 
@@ -259,6 +259,9 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
  * borrowing/renewal, fallback routing, and safe pagination termination.
  */
 public interface BorrowedSession<A : Any> {
+
+    /** Originating platform/app identifier inherited from the owning [Nana7miSessionEngine]. */
+    public val borrowSource: BorrowSource
 
     /** Current atomic snapshot of the session's finite state machine. */
     public val state: BorrowedSessionState<A>
@@ -320,7 +323,7 @@ public interface BorrowedSession<A : Any> {
         lease: ExecutionLease,
         stage: String = "request",
         successDetails: ((T) -> String)? = null,
-        request: suspend (BorrowedAccount<A>) -> T,
+        request: suspend (BorrowedAccess) -> T,
     ): T
 
     /**

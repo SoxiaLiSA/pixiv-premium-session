@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
  * to preserve binary compatibility across future SDK releases.
  */
 public class Nana7miSessionConfig<A : Any> private constructor(
+    public val borrowSource: BorrowSource,
     public val dispatcher: AccountDispatcher<A>,
     public val tokenRefresher: AccountTokenRefresher,
     public val payloadUpdater: AccountPayloadUpdater<A>,
@@ -31,6 +32,7 @@ public class Nana7miSessionConfig<A : Any> private constructor(
 ) {
     /** Creates a mutable [Builder] copied from this configuration. */
     public fun newBuilder(): Builder<A> = Builder<A>()
+        .borrowSource(borrowSource)
         .dispatcher(dispatcher)
         .tokenRefresher(tokenRefresher)
         .payloadUpdater(payloadUpdater)
@@ -47,6 +49,7 @@ public class Nana7miSessionConfig<A : Any> private constructor(
 
     @Nana7miDsl
     public class Builder<A : Any> {
+        public var borrowSource: BorrowSource? = null
         public var dispatcher: AccountDispatcher<A>? = null
         public var tokenRefresher: AccountTokenRefresher? = null
         public var payloadUpdater: AccountPayloadUpdater<A>? = null
@@ -61,6 +64,9 @@ public class Nana7miSessionConfig<A : Any> private constructor(
         public var tokenValidDurationMs: Long = DEFAULT_TOKEN_VALID_DURATION_MS
         public var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 
+        public fun borrowSource(source: BorrowSource): Builder<A> = apply { this.borrowSource = source }
+        public fun borrowSource(id: String): Builder<A> = apply { this.borrowSource = BorrowSource.of(id) }
+        public fun borrowSource(id: String, app: String): Builder<A> = apply { this.borrowSource = BorrowSource.of(id, app) }
         public fun dispatcher(dispatcher: AccountDispatcher<A>): Builder<A> = apply { this.dispatcher = dispatcher }
         public fun tokenRefresher(refresher: AccountTokenRefresher): Builder<A> = apply { this.tokenRefresher = refresher }
         public fun payloadUpdater(updater: AccountPayloadUpdater<A>): Builder<A> = apply { this.payloadUpdater = updater }
@@ -78,6 +84,7 @@ public class Nana7miSessionConfig<A : Any> private constructor(
         public fun build(): Nana7miSessionConfig<A> {
             require(tokenValidDurationMs > 0L) { "tokenValidDurationMs must be positive" }
             return Nana7miSessionConfig(
+                borrowSource = requireNotNull(borrowSource) { "borrowSource must be configured" },
                 dispatcher = requireNotNull(dispatcher) { "dispatcher must be configured" },
                 tokenRefresher = requireNotNull(tokenRefresher) { "tokenRefresher must be configured" },
                 payloadUpdater = requireNotNull(payloadUpdater) { "payloadUpdater must be configured" },
@@ -126,6 +133,10 @@ public class Nana7miSessionEngine<A : Any> @JvmOverloads public constructor(
 
     private val closed: AtomicBoolean = AtomicBoolean(false)
     private val safeObserver: SafeSessionObserver = SafeSessionObserver(config.observer)
+
+    /** Originating platform/app identifier attached to every borrow spawned by this engine. */
+    public val borrowSource: BorrowSource
+        get() = config.borrowSource
 
     /** `true` once [close] has been invoked on this engine. */
     public val isClosed: Boolean
@@ -181,6 +192,10 @@ public class Nana7miSessionEngine<A : Any> @JvmOverloads public constructor(
         private val configBuilder: Nana7miSessionConfig.Builder<A> = Nana7miSessionConfig.Builder()
         public var serialCoordinator: SerialExecutionCoordinator? = null
 
+        public var borrowSource: BorrowSource?
+            get() = configBuilder.borrowSource
+            set(value) { configBuilder.borrowSource = value }
+
         public var dispatcher: AccountDispatcher<A>?
             get() = configBuilder.dispatcher
             set(value) { configBuilder.dispatcher = value }
@@ -233,6 +248,9 @@ public class Nana7miSessionEngine<A : Any> @JvmOverloads public constructor(
             get() = configBuilder.ioDispatcher
             set(value) { configBuilder.ioDispatcher = value }
 
+        public fun borrowSource(source: BorrowSource): Builder<A> = apply { this.borrowSource = source }
+        public fun borrowSource(id: String): Builder<A> = apply { this.borrowSource = BorrowSource.of(id) }
+        public fun borrowSource(id: String, app: String): Builder<A> = apply { this.borrowSource = BorrowSource.of(id, app) }
         public fun dispatcher(dispatcher: AccountDispatcher<A>): Builder<A> = apply { this.dispatcher = dispatcher }
         public fun tokenRefresher(refresher: AccountTokenRefresher): Builder<A> = apply { this.tokenRefresher = refresher }
         public fun payloadUpdater(updater: AccountPayloadUpdater<A>): Builder<A> = apply { this.payloadUpdater = updater }

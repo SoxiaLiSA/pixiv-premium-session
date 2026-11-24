@@ -52,9 +52,24 @@ public class JavaInteropTest {
         SessionObserver observer = SessionObserver.composite(SessionObserver.NO_OP, event -> {});
         assertNotNull(observer);
 
+        BorrowSource source = BorrowSource.of("pixiv-viewer-app");
+        assertEquals("pixiv-viewer-app", source.getId());
+        assertEquals("pixiv-viewer-app", source.getApp());
+        assertEquals("shaft", BorrowSource.SHAFT_GITHUB_RELEASE.getApp());
+        assertEquals("shaft-github-release", BorrowSource.SHAFT_GITHUB_RELEASE.getId());
+
+        DispatchRequest dispatchRequest = DispatchRequest.builder()
+                .requesterUid(42L)
+                .requestId("req-1")
+                .source(BorrowSource.SHAFT_GITHUB_RELEASE)
+                .build();
+        assertEquals(42L, dispatchRequest.getRequesterUid());
+        assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, dispatchRequest.getSource());
+
         InMemoryAccountReportStore<String> store = new InMemoryAccountReportStore<>();
         Nana7miSessionConfig<String> config = Nana7miSessionConfig.<String>builder()
-                .dispatcher((uid, reqId, cont) -> AcquireResult.NoAccount.INSTANCE)
+                .borrowSource(BorrowSource.SHAFT_GITHUB_RELEASE)
+                .dispatcher((request, cont) -> AcquireResult.NoAccount.INSTANCE)
                 .tokenRefresher((uid, rt, cont) -> new TokenRefreshOutcome.Failed(new RuntimeException()))
                 .payloadUpdater((prev, tokens, premium) -> prev)
                 .reportStore(store)
@@ -67,7 +82,9 @@ public class JavaInteropTest {
 
         try (Nana7miSessionEngine<String> engine = new Nana7miSessionEngine<>(config)) {
             assertFalse(engine.isClosed());
+            assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, engine.getBorrowSource());
             BorrowedSession<String> session = engine.newSession();
+            assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, session.getBorrowSource());
             assertEquals(BorrowedSessionState.Idle.INSTANCE, session.getState());
         }
     }

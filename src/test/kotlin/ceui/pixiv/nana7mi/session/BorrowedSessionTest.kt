@@ -20,6 +20,7 @@ class BorrowedSessionTest {
     private class OAuthExpiredException : RuntimeException("oauth expired")
 
     private fun buildEngine(
+        borrowSource: BorrowSource = BorrowSource.SHAFT_GITHUB_DEBUG,
         clock: FakeSessionClock = FakeSessionClock(),
         reportStore: AccountReportStore<TestPayload> = FakeAccountReportStore(),
         observer: SessionObserver = SessionObserver.NO_OP,
@@ -33,6 +34,7 @@ class BorrowedSessionTest {
     ): Nana7miSessionEngine<TestPayload> {
         val idIndex = AtomicInteger(0)
         return Nana7miSessionEngine.create {
+            this.borrowSource = borrowSource
             this.dispatcher = dispatcher
             this.tokenRefresher = refresher
             this.payloadUpdater = TestPayloadUpdater
@@ -49,11 +51,43 @@ class BorrowedSessionTest {
     }
 
     @Test
+    fun `dispatcher and observer events receive configured borrowSource`() = runTest {
+        val seenRequests = mutableListOf<DispatchRequest>()
+        val observer = RecordingSessionObserver()
+        val source = BorrowSource.of("pixez")
+        val account = testBorrowedAccount(uid = 102L, expired = false)
+        val engine = buildEngine(
+            borrowSource = source,
+            observer = observer,
+            dispatcher = { req ->
+                seenRequests.add(req)
+                AcquireResult.Success(account)
+            },
+        )
+        val session = engine.newSession()
+
+        assertEquals(source, engine.borrowSource)
+        assertEquals(source, session.borrowSource)
+
+        val result = session.acquireReady(requesterUid = 31660292L, requestId = "idem-src")
+        assertTrue(result is AcquireResult.Success)
+        assertEquals(1, seenRequests.size)
+        assertEquals(31660292L, seenRequests.single().requesterUid)
+        assertEquals("idem-src", seenRequests.single().requestId)
+        assertEquals(source, seenRequests.single().source)
+
+        val started = observer.events.filterIsInstance<SessionEvent.FetchStarted>().single()
+        val completed = observer.events.filterIsInstance<SessionEvent.FetchCompleted>().single()
+        assertEquals(source, started.source)
+        assertEquals(source, completed.source)
+    }
+
+    @Test
     fun `disabled access policy returns Disabled without contacting dispatcher`() = runTest {
         var dispatchCalls = 0
         val engine = buildEngine(
             accessPolicy = SessionAccessPolicy.denied("disabled_for_lite"),
-            dispatcher = { _, _ ->
+            dispatcher = { _ ->
                 dispatchCalls++
                 AcquireResult.NoAccount
             },
@@ -74,7 +108,7 @@ class BorrowedSessionTest {
         val observer = RecordingSessionObserver()
         val engine = buildEngine(
             observer = observer,
-            dispatcher = { _, _ ->
+            dispatcher = { _ ->
                 dispatchCalls++
                 AcquireResult.NoAccount
             },
@@ -100,7 +134,7 @@ class BorrowedSessionTest {
     fun `legacy null requestId dispatch is never retried on transient transport failure`() = runTest {
         var dispatchCalls = 0
         val engine = buildEngine(
-            dispatcher = { _, _ ->
+            dispatcher = { _ ->
                 dispatchCalls++
                 AcquireResult.NetworkFailure(ConnectException("refused"))
             },
@@ -118,8 +152,8 @@ class BorrowedSessionTest {
         val seenIds = mutableListOf<String?>()
         val account = testBorrowedAccount(uid = 102L, expired = false)
         val engine = buildEngine(
-            dispatcher = { _, reqId ->
-                seenIds.add(reqId)
+            dispatcher = { req ->
+                seenIds.add(req.requestId)
                 if (seenIds.size == 1) AcquireResult.NetworkFailure(ConnectException("transient"))
                 else AcquireResult.Success(account)
             },
@@ -142,7 +176,7 @@ class BorrowedSessionTest {
         val engine = buildEngine(
             reportStore = store,
             observer = observer,
-            dispatcher = { _, _ -> AcquireResult.NotPremium(uid = 102L, payload = lapsedPayload) },
+            dispatcher = { _ -> AcquireResult.NotPremium(uid = 102L, payload = lapsedPayload) },
         )
         val session = engine.newSession()
 
@@ -166,7 +200,7 @@ class BorrowedSessionTest {
         }
         val engine = buildEngine(
             observer = observer,
-            dispatcher = { _, _ -> AcquireResult.RateLimited(limitInfo) },
+            dispatcher = { _ -> AcquireResult.RateLimited(limitInfo) },
         )
 
         val result = engine.newSession().acquireReady(requesterUid = 1L, requestId = "r1")
@@ -197,7 +231,7 @@ class BorrowedSessionTest {
         val engine = buildEngine(
             clock = clock,
             reportStore = store,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { uid, rt ->
                 assertEquals(102L, uid)
                 assertEquals("old-refresh", rt)
@@ -239,7 +273,7 @@ class BorrowedSessionTest {
         val stale = testBorrowedAccount(uid = 102L, expired = true)
         val engine = buildEngine(
             reportStore = store,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.Success(
                     testRefreshedTokens("new-at", "new-rt", reportedUid = 102L, reportedIsPremium = true),
@@ -261,7 +295,7 @@ class BorrowedSessionTest {
         val stale = testBorrowedAccount(uid = 102L, refreshToken = "revoked-rt", expired = true)
         val engine = buildEngine(
             reportStore = store,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.InvalidRefreshToken(RuntimeException("Invalid refresh token"))
             },
@@ -282,7 +316,7 @@ class BorrowedSessionTest {
         val engine = buildEngine(
             reportStore = store,
             observer = observer,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.Success(
                     testRefreshedTokens("new-at", "new-rt", reportedUid = 102L, reportedIsPremium = false),
@@ -311,7 +345,7 @@ class BorrowedSessionTest {
         val stale = testBorrowedAccount(uid = 102L, expired = true, isPremium = true)
         val engine = buildEngine(
             reportStore = store,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.Success(
                     testRefreshedTokens("new-at", "new-rt", reportedUid = 999L, reportedIsPremium = false),
@@ -340,7 +374,7 @@ class BorrowedSessionTest {
         val engine = buildEngine(
             clock = clock,
             reportStore = store,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.Success(
                     testRefreshedTokens("fresh-at", "fresh-rt", reportedUid = 102L, reportedIsPremium = true),
@@ -379,7 +413,7 @@ class BorrowedSessionTest {
         var refreshCalls = 0
         val engine = buildEngine(
             clock = clock,
-            dispatcher = { _, _ -> AcquireResult.Success(initial) },
+            dispatcher = { _ -> AcquireResult.Success(initial) },
             refresher = { _, _ ->
                 refreshCalls++
                 TokenRefreshOutcome.Success(
@@ -415,7 +449,7 @@ class BorrowedSessionTest {
         var refreshCalls = 0
         val engine = buildEngine(
             clock = clock,
-            dispatcher = { _, _ -> AcquireResult.Success(initial) },
+            dispatcher = { _ -> AcquireResult.Success(initial) },
             refresher = { _, _ ->
                 refreshCalls++
                 TokenRefreshOutcome.Success(
@@ -451,7 +485,7 @@ class BorrowedSessionTest {
         var dispatchCalls = 0
         val engine = buildEngine(
             clock = clock,
-            dispatcher = { _, _ ->
+            dispatcher = { _ ->
                 dispatchCalls++
                 AcquireResult.Success(stale)
             },
@@ -488,8 +522,8 @@ class BorrowedSessionTest {
         val account = testBorrowedAccount(uid = 200L)
         val engine = buildEngine(
             requestIds = listOf("fresh-id-2"),
-            dispatcher = { _, reqId ->
-                seenIds.add(reqId)
+            dispatcher = { req ->
+                seenIds.add(req.requestId)
                 if (seenIds.size == 1) AcquireResult.HttpFailure(409)
                 else AcquireResult.Success(account)
             },
@@ -511,8 +545,8 @@ class BorrowedSessionTest {
     fun `cached cursor does not retry non-409 failures`() = runTest {
         val seenIds = mutableListOf<String?>()
         val engine = buildEngine(
-            dispatcher = { _, reqId ->
-                seenIds.add(reqId)
+            dispatcher = { req ->
+                seenIds.add(req.requestId)
                 AcquireResult.HttpFailure(500)
             },
         )
@@ -527,7 +561,7 @@ class BorrowedSessionTest {
 
     @Test
     fun `markCursorFromCache rejects missing paid id when protocol requires it`() {
-        val engine = buildEngine(dispatcher = { _, _ -> AcquireResult.NoAccount })
+        val engine = buildEngine(dispatcher = { _ -> AcquireResult.NoAccount })
         val session = engine.newSession()
 
         val error = runCatching {
@@ -545,7 +579,7 @@ class BorrowedSessionTest {
         val stale = testBorrowedAccount(uid = 102L, expired = true)
         val engine = buildEngine(
             reportStore = store,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 enteredRefresh.countDown()
                 allowRefreshReturn.await(2, TimeUnit.SECONDS)
@@ -592,9 +626,14 @@ class BorrowedSessionTest {
             accessToken = "rotated-secret-access",
             refreshToken = "rotated-secret-refresh",
         )
+        val access = account.toAccess()
 
         assertFalse(account.toString().contains("super-secret-access"))
         assertFalse(account.toString().contains("super-secret-refresh"))
+        assertFalse(access.toString().contains("super-secret-access"))
+        assertEquals("Bearer super-secret-access", access.authorizationHeader())
+        assertEquals(account.uid, access.uid)
+        assertEquals(account.expiresAtMs, access.expiresAtMs)
         assertFalse(tokens.toString().contains("rotated-secret-access"))
         assertFalse(tokens.toString().contains("rotated-secret-refresh"))
         assertTrue(runCatching { testRefreshedTokens(" ", "rt") }.isFailure)
@@ -617,7 +656,7 @@ class BorrowedSessionTest {
         val deliverEngine = buildEngine(
             reportStore = deliveringStore,
             observer = observer,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.Success(
                     testRefreshedTokens("new-at", "new-rt", reportedUid = 102L, reportedIsPremium = true),
@@ -646,7 +685,7 @@ class BorrowedSessionTest {
         }
         val persistEngine = buildEngine(
             reportStore = brokenPersistStore,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
             refresher = { _, _ ->
                 TokenRefreshOutcome.Success(
                     testRefreshedTokens("new-at", "new-rt", reportedUid = 102L, reportedIsPremium = true),
@@ -664,7 +703,7 @@ class BorrowedSessionTest {
         val stale = testBorrowedAccount(uid = 42L, refreshToken = null, updatedAtMs = 0L, expiresAtMs = 0L)
         val engine = buildEngine(
             clock = clock,
-            dispatcher = { _, _ -> AcquireResult.Success(stale) },
+            dispatcher = { _ -> AcquireResult.Success(stale) },
         )
         val session = engine.newSession()
         session.acquireReady(requesterUid = 1L, requestId = "r1")

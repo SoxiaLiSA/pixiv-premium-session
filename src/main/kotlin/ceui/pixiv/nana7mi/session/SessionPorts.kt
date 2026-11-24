@@ -1,5 +1,6 @@
 package ceui.pixiv.nana7mi.session
 
+import java.util.Objects
 import java.util.UUID as JavaUuid
 
 /**
@@ -64,13 +65,70 @@ public fun interface SessionAccessPolicy {
 }
 
 /**
- * Backend port that dispatches one borrowed account for [requesterUid].
+ * Immutable input handed to [AccountDispatcher.dispatch] for a single borrowed-account acquisition.
+ *
+ * Non-`data` immutable class with [Builder] / [newBuilder] to preserve binary compatibility as
+ * future dispatch metadata is introduced.
+ */
+public class DispatchRequest private constructor(
+    public val requesterUid: Long,
+    public val requestId: String?,
+    public val source: BorrowSource,
+) {
+    /** Creates a mutable [Builder] initialized with all fields of this request. */
+    public fun newBuilder(): Builder = Builder()
+        .requesterUid(requesterUid)
+        .requestId(requestId)
+        .source(source)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DispatchRequest) return false
+        return requesterUid == other.requesterUid &&
+            requestId == other.requestId &&
+            source == other.source
+    }
+
+    override fun hashCode(): Int = Objects.hash(requesterUid, requestId, source)
+
+    override fun toString(): String =
+        "DispatchRequest(requesterUid=$requesterUid, requestId=$requestId, source=$source)"
+
+    @Nana7miDsl
+    public class Builder {
+        public var requesterUid: Long = 0L
+        public var requestId: String? = null
+        public var source: BorrowSource? = null
+
+        public fun requesterUid(uid: Long): Builder = apply { this.requesterUid = uid }
+        public fun requestId(requestId: String?): Builder = apply { this.requestId = requestId }
+        public fun source(source: BorrowSource): Builder = apply { this.source = source }
+
+        public fun build(): DispatchRequest = DispatchRequest(
+            requesterUid = requesterUid,
+            requestId = requestId,
+            source = requireNotNull(source) { "source must be configured" },
+        )
+    }
+
+    public companion object {
+        @JvmStatic
+        public fun builder(): Builder = Builder()
+
+        public inline fun create(block: Builder.() -> Unit): DispatchRequest =
+            Builder().apply(block).build()
+    }
+}
+
+/**
+ * Backend port that dispatches one borrowed account for [DispatchRequest.requesterUid], attributing
+ * the borrow to [DispatchRequest.source].
  *
  * Implementations must map HTTP/network/malformed errors into [AcquireResult] values and let
  * [kotlinx.coroutines.CancellationException] propagate unchanged.
  */
 public fun interface AccountDispatcher<A : Any> {
-    public suspend fun dispatch(requesterUid: Long, requestId: String?): AcquireResult<A>
+    public suspend fun dispatch(request: DispatchRequest): AcquireResult<A>
 }
 
 /**
@@ -134,6 +192,6 @@ public fun interface AuthFailureClassifier {
  * borrowed-account request succeeds — never for fallback or direct-account responses.
  */
 public interface BorrowedPageCache<T : Any> {
-    public suspend fun lookup(requestId: String?): T?
+    public suspend fun lookup(requestId: String?, source: BorrowSource): T?
     public fun store(page: T)
 }
