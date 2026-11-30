@@ -293,6 +293,7 @@ internal class DefaultBorrowedSession<A : Any>(
             requesterUid = request.requesterUid,
             requestId = firstRequestId,
             page = SearchCachePage.FIRST,
+            bypassCache = request.bypassCache,
             stage = request.requestStage,
         )
         if (cached != null) {
@@ -301,6 +302,8 @@ internal class DefaultBorrowedSession<A : Any>(
             return request.hooks.aroundFlow {
                 request.hooks.aroundCacheHit(firstRequestId) {
                     request.postProcess(cached)
+                }.also {
+                    request.hooks.onBorrowedPageResult(fromCache = true)
                 }
             }
         }
@@ -321,23 +324,26 @@ internal class DefaultBorrowedSession<A : Any>(
                 request.hooks.onAccountBorrowed(active.uid)
                 observer.emit(SessionEvent.BorrowedRequestStarted(request.requestStage, active.uid))
                 try {
-                    val page = request.hooks.aroundBorrowedRequest(active.uid, firstRequestId) {
-                        val raw = executeWithRefresh(
+                    val raw = request.hooks.aroundBorrowedRequest(active.uid, firstRequestId) {
+                        executeWithRefresh(
                             initial = active,
                             lease = lease,
                             stage = request.requestStage,
                             successDetails = request.successDetails,
                             request = request.request,
                         )
-                        safeCacheStore(
-                            cache = request.cache,
-                            requesterUid = request.requesterUid,
-                            page = SearchCachePage.FIRST,
-                            value = raw,
-                            stage = request.requestStage,
-                        )
-                        request.postProcess(raw)
                     }
+                    safeCacheStore(
+                        cache = request.cache,
+                        requesterUid = request.requesterUid,
+                        requestId = firstRequestId,
+                        page = SearchCachePage.FIRST,
+                        bypassCache = request.bypassCache,
+                        value = raw,
+                        stage = request.requestStage,
+                    )
+                    val page = request.postProcess(raw)
+                    request.hooks.onBorrowedPageResult(fromCache = false)
                     FirstPageOutcome.Completed(page)
                 } catch (ce: CancellationException) {
                     throw ce
@@ -400,6 +406,7 @@ internal class DefaultBorrowedSession<A : Any>(
                 requesterUid = request.requesterUid,
                 requestId = nextRequestId,
                 page = SearchCachePage.NEXT,
+                bypassCache = request.bypassCache,
                 stage = request.requestStage,
             )
         } else {
@@ -408,6 +415,8 @@ internal class DefaultBorrowedSession<A : Any>(
         if (cached != null) {
             return request.hooks.aroundCacheHit(nextRequestId) {
                 request.postProcess(cached)
+            }.also {
+                request.hooks.onBorrowedPageResult(fromCache = true)
             }
         }
 
@@ -452,23 +461,26 @@ internal class DefaultBorrowedSession<A : Any>(
                 }
 
                 observer.emit(SessionEvent.BorrowedRequestStarted(request.requestStage, active.uid))
-                val page = request.hooks.aroundBorrowedRequest(active.uid, nextRequestId) {
-                    val raw = executeWithRefresh(
+                val raw = request.hooks.aroundBorrowedRequest(active.uid, nextRequestId) {
+                    executeWithRefresh(
                         initial = active,
                         lease = lease,
                         stage = request.requestStage,
                         successDetails = request.successDetails,
                         request = request.request,
                     )
-                    safeCacheStore(
-                        cache = request.cache,
-                        requesterUid = request.requesterUid,
-                        page = SearchCachePage.NEXT,
-                        value = raw,
-                        stage = request.requestStage,
-                    )
-                    request.postProcess(raw)
                 }
+                safeCacheStore(
+                    cache = request.cache,
+                    requesterUid = request.requesterUid,
+                    requestId = nextRequestId,
+                    page = SearchCachePage.NEXT,
+                    bypassCache = request.bypassCache,
+                    value = raw,
+                    stage = request.requestStage,
+                )
+                val page = request.postProcess(raw)
+                request.hooks.onBorrowedPageResult(fromCache = false)
                 NextPageOutcome.Completed(page)
             } catch (ce: CancellationException) {
                 throw ce
@@ -529,16 +541,20 @@ internal class DefaultBorrowedSession<A : Any>(
         requesterUid: Long,
         requestId: String?,
         page: SearchCachePage,
+        bypassCache: Boolean,
         stage: String,
     ): T? {
         if (cache == null) return null
+        // Bypass requires an idempotent requestId to safely negotiate a bypass fill receipt.
+        if (bypassCache && requestId == null) return null
         val lookupRequest = CacheLookupRequest.create {
             this.requesterUid = requesterUid
             this.requestId = requestId
             this.source = config.borrowSource
             this.page = page
+            this.bypassCache = bypassCache
         }
-        return try {
+        val result = try {
             if (requestId == null) {
                 // Legacy backends without requestId idempotency cannot deduplicate metered hits.
                 cache.lookup(lookupRequest)
@@ -553,20 +569,26 @@ internal class DefaultBorrowedSession<A : Any>(
             observer.emit(SessionEvent.CacheOperationFailed(stage, CacheOperation.LOOKUP, error))
             null
         }
+        // Enforce the bypass contract even if a cache adapter erroneously returned a page.
+        return if (bypassCache) null else result
     }
 
     private fun <T : Any> safeCacheStore(
         cache: BorrowedPageCache<T>?,
         requesterUid: Long,
+        requestId: String?,
         page: SearchCachePage,
+        bypassCache: Boolean,
         value: T,
         stage: String,
     ) {
         if (cache == null) return
         val storeRequest = CacheStoreRequest.create(value) {
             this.requesterUid = requesterUid
+            this.requestId = requestId
             this.source = config.borrowSource
             this.page = page
+            this.bypassCache = bypassCache
         }
         try {
             cache.store(storeRequest)

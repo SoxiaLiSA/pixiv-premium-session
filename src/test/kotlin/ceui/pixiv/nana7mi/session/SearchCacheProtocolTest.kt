@@ -190,25 +190,50 @@ class SearchCacheProtocolTest {
             source = BorrowSource.SHAFT_GITHUB_RELEASE
             page = SearchCachePage.NEXT
         }
-        val rebuilt = lookup.newBuilder().requestId("req-2").build()
+        assertFalse(lookup.bypassCache)
+        val rebuilt = lookup.newBuilder().requestId("req-2").bypassCache(true).build()
         assertEquals(77L, lookup.requesterUid)
         assertEquals("req-1", lookup.requestId)
         assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, lookup.source)
         assertEquals(SearchCachePage.NEXT, lookup.page)
         assertEquals("req-2", rebuilt.requestId)
+        assertTrue(rebuilt.bypassCache)
         assertNotEquals(lookup, rebuilt)
 
         val storeReq = CacheStoreRequest.create("payload") {
             requesterUid = 77L
+            requestId = "req-1"
             source = BorrowSource.SHAFT_GITHUB_RELEASE
             page = SearchCachePage.FIRST
+            bypassCache = true
         }
         assertEquals("payload", storeReq.value)
         assertEquals(77L, storeReq.requesterUid)
+        assertEquals("req-1", storeReq.requestId)
         assertEquals(SearchCachePage.FIRST, storeReq.page)
-        assertEquals(
-            "payload-2",
-            storeReq.newBuilder("payload-2").build().value,
-        )
+        assertTrue(storeReq.bypassCache)
+        assertFalse(storeReq.toString().contains("payload"))
+        val rebuiltStore = storeReq.newBuilder("payload-2").build()
+        assertEquals("payload-2", rebuiltStore.value)
+        assertEquals("req-1", rebuiltStore.requestId)
+        assertTrue(rebuiltStore.bypassCache)
+    }
+
+    @Test
+    fun `SearchCacheFillReceipt validates inputs, checks requester ownership, and redacts token`() {
+        assertNull(SearchCacheFillReceipt.ofOrNull(0L, "tok"))
+        assertNull(SearchCacheFillReceipt.ofOrNull(-1L, "tok"))
+        assertNull(SearchCacheFillReceipt.ofOrNull(42L, null))
+        assertNull(SearchCacheFillReceipt.ofOrNull(42L, "   "))
+
+        val receipt = SearchCacheFillReceipt.of(42L, "secret-store-token")
+        assertEquals(42L, receipt.requesterUid)
+        assertEquals("secret-store-token", receipt.token)
+        assertTrue(receipt.matchesRequester(42L))
+        assertFalse(receipt.matchesRequester(99L))
+        assertFalse(receipt.matchesRequester(0L))
+        assertFalse(receipt.toString().contains("secret-store-token"))
+        assertTrue(receipt.toString().contains("<redacted>"))
+        assertEquals(receipt, SearchCacheFillReceipt.ofOrNull(42L, "secret-store-token"))
     }
 }

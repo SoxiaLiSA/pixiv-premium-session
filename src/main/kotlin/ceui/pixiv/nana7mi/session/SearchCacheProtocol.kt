@@ -24,6 +24,11 @@ public enum class SearchCachePage(public val wire: String) {
 /**
  * Immutable input handed to [BorrowedPageCache.lookup] for a single borrowed page lookup.
  *
+ * When [bypassCache] is `true`, the caller is explicitly requesting a fresh live borrowed page
+ * rather than reusing cached content; implementations may contact a backend bypass endpoint to
+ * obtain a one-time [SearchCacheFillReceipt] so the fresh page can backfill the cache, and
+ * [BorrowedSession] enforces that no cached page is returned while bypassing.
+ *
  * Non-`data` immutable class with [Builder] / [newBuilder] to preserve binary compatibility as
  * future cache metadata is introduced.
  */
@@ -32,6 +37,7 @@ public class CacheLookupRequest private constructor(
     public val requestId: String?,
     public val source: BorrowSource,
     public val page: SearchCachePage,
+    public val bypassCache: Boolean,
 ) {
     /** Creates a mutable [Builder] initialized with all fields of this request. */
     public fun newBuilder(): Builder = Builder()
@@ -39,6 +45,7 @@ public class CacheLookupRequest private constructor(
         .requestId(requestId)
         .source(source)
         .page(page)
+        .bypassCache(bypassCache)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -46,13 +53,14 @@ public class CacheLookupRequest private constructor(
         return requesterUid == other.requesterUid &&
             requestId == other.requestId &&
             source == other.source &&
-            page == other.page
+            page == other.page &&
+            bypassCache == other.bypassCache
     }
 
-    override fun hashCode(): Int = Objects.hash(requesterUid, requestId, source, page)
+    override fun hashCode(): Int = Objects.hash(requesterUid, requestId, source, page, bypassCache)
 
     override fun toString(): String =
-        "CacheLookupRequest(requesterUid=$requesterUid, requestId=$requestId, source=$source, page=$page)"
+        "CacheLookupRequest(requesterUid=$requesterUid, requestId=$requestId, source=$source, page=$page, bypassCache=$bypassCache)"
 
     @Nana7miDsl
     public class Builder {
@@ -60,17 +68,20 @@ public class CacheLookupRequest private constructor(
         public var requestId: String? = null
         public var source: BorrowSource? = null
         public var page: SearchCachePage = SearchCachePage.FIRST
+        public var bypassCache: Boolean = false
 
         public fun requesterUid(uid: Long): Builder = apply { this.requesterUid = uid }
         public fun requestId(requestId: String?): Builder = apply { this.requestId = requestId }
         public fun source(source: BorrowSource): Builder = apply { this.source = source }
         public fun page(page: SearchCachePage): Builder = apply { this.page = page }
+        public fun bypassCache(bypass: Boolean): Builder = apply { this.bypassCache = bypass }
 
         public fun build(): CacheLookupRequest = CacheLookupRequest(
             requesterUid = requesterUid,
             requestId = requestId,
             source = requireNotNull(source) { "source must be configured" },
             page = page,
+            bypassCache = bypassCache,
         )
     }
 
@@ -86,50 +97,66 @@ public class CacheLookupRequest private constructor(
 /**
  * Immutable input handed to [BorrowedPageCache.store] after a live borrowed page succeeds.
  *
+ * [BorrowedSession] invokes [BorrowedPageCache.store] after `aroundBorrowedRequest` returns and
+ * before `postProcess` runs, guaranteeing that [value] is the raw upstream page while any
+ * request-completion telemetry recorded by `aroundBorrowedRequest` has already settled.
+ *
  * Non-`data` immutable class with [Builder] / [newBuilder] for binary compatibility.
  */
 public class CacheStoreRequest<out T : Any> private constructor(
     public val requesterUid: Long,
+    public val requestId: String?,
     public val source: BorrowSource,
     public val page: SearchCachePage,
+    public val bypassCache: Boolean,
     public val value: T,
 ) {
     /** Creates a mutable [Builder] initialized with all fields of this request. */
     public fun <R : Any> newBuilder(value: R): Builder<R> = Builder(value)
         .requesterUid(requesterUid)
+        .requestId(requestId)
         .source(source)
         .page(page)
+        .bypassCache(bypassCache)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is CacheStoreRequest<*>) return false
         return requesterUid == other.requesterUid &&
+            requestId == other.requestId &&
             source == other.source &&
             page == other.page &&
+            bypassCache == other.bypassCache &&
             value == other.value
     }
 
-    override fun hashCode(): Int = Objects.hash(requesterUid, source, page, value)
+    override fun hashCode(): Int = Objects.hash(requesterUid, requestId, source, page, bypassCache, value)
 
     override fun toString(): String =
-        "CacheStoreRequest(requesterUid=$requesterUid, source=$source, page=$page)"
+        "CacheStoreRequest(requesterUid=$requesterUid, requestId=$requestId, source=$source, page=$page, bypassCache=$bypassCache)"
 
     @Nana7miDsl
     public class Builder<T : Any>(
         public var value: T,
     ) {
         public var requesterUid: Long = 0L
+        public var requestId: String? = null
         public var source: BorrowSource? = null
         public var page: SearchCachePage = SearchCachePage.FIRST
+        public var bypassCache: Boolean = false
 
         public fun requesterUid(uid: Long): Builder<T> = apply { this.requesterUid = uid }
+        public fun requestId(requestId: String?): Builder<T> = apply { this.requestId = requestId }
         public fun source(source: BorrowSource): Builder<T> = apply { this.source = source }
         public fun page(page: SearchCachePage): Builder<T> = apply { this.page = page }
+        public fun bypassCache(bypass: Boolean): Builder<T> = apply { this.bypassCache = bypass }
 
         public fun build(): CacheStoreRequest<T> = CacheStoreRequest(
             requesterUid = requesterUid,
+            requestId = requestId,
             source = requireNotNull(source) { "source must be configured" },
             page = page,
+            bypassCache = bypassCache,
             value = value,
         )
     }
@@ -142,6 +169,49 @@ public class CacheStoreRequest<out T : Any> private constructor(
             value: T,
             block: Builder<T>.() -> Unit,
         ): CacheStoreRequest<T> = Builder(value).apply(block).build()
+    }
+}
+
+/**
+ * Immutable one-time cache fill receipt issued by a cache miss or cache-bypass negotiation.
+ *
+ * Holding a [SearchCacheFillReceipt] on a single-use [BorrowedPageCache] instance binds each fill
+ * token strictly to the exact page operation that received it, preventing concurrent lookups for
+ * the same cache key from overwriting or consuming each other's receipts.
+ *
+ * [toString] redacts [token] so fill credentials can never accidentally leak into logs.
+ */
+public class SearchCacheFillReceipt private constructor(
+    public val requesterUid: Long,
+    public val token: String,
+) {
+    /** Returns `true` when [uid] is positive and matches [requesterUid]. */
+    public fun matchesRequester(uid: Long): Boolean = uid > 0L && requesterUid == uid
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SearchCacheFillReceipt) return false
+        return requesterUid == other.requesterUid && token == other.token
+    }
+
+    override fun hashCode(): Int = Objects.hash(requesterUid, token)
+
+    override fun toString(): String =
+        "SearchCacheFillReceipt(requesterUid=$requesterUid, token=<redacted>)"
+
+    public companion object {
+        @JvmStatic
+        public fun of(requesterUid: Long, token: String): SearchCacheFillReceipt {
+            require(requesterUid > 0L) { "requesterUid must be positive" }
+            require(token.isNotBlank()) { "token must not be blank" }
+            return SearchCacheFillReceipt(requesterUid, token)
+        }
+
+        @JvmStatic
+        public fun ofOrNull(requesterUid: Long, token: String?): SearchCacheFillReceipt? {
+            if (requesterUid <= 0L || token.isNullOrBlank()) return null
+            return SearchCacheFillReceipt(requesterUid, token)
+        }
     }
 }
 

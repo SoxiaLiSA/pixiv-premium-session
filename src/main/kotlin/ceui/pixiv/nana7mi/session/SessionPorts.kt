@@ -188,13 +188,18 @@ public fun interface AuthFailureClassifier {
  * Optional cache-aside port for one borrowed page operation (first page or pagination).
  *
  * [lookup] receives a [CacheLookupRequest] carrying the flow's `requesterUid`, optional
- * idempotency `requestId`, originating [BorrowSource], and [SearchCachePage]. When `requestId` is
- * non-null, the session wraps [lookup] with the engine's bounded [NetworkRetryExecutor]; throwing a
- * retryable transport exception allows automatic retry, and any residual exception is isolated and
- * degraded to a cache miss (while [kotlinx.coroutines.CancellationException] always propagates).
+ * idempotency `requestId`, originating [BorrowSource], [SearchCachePage], and `bypassCache` flag.
+ * When `requestId` is non-null, the session wraps [lookup] with the engine's bounded
+ * [NetworkRetryExecutor]; throwing a retryable transport exception allows automatic retry, and any
+ * residual exception is isolated and degraded to a cache miss (while
+ * [kotlinx.coroutines.CancellationException] always propagates). When `bypassCache` is `true`,
+ * [lookup] is only invoked if `requestId != null` (to negotiate a bypass fill receipt), and the
+ * session always discards any returned value so the request borrows live.
  *
- * [store] receives a [CacheStoreRequest] and is invoked only after a live borrowed-account request
- * succeeds — never for fallback or direct-account responses.
+ * [store] receives a [CacheStoreRequest] (carrying `requestId`, `bypassCache`, and the raw
+ * un-post-processed upstream response) and is invoked only after a live borrowed-account request
+ * and its `aroundBorrowedRequest` hook have completed — never for fallback or direct-account
+ * responses.
  */
 public interface BorrowedPageCache<T : Any> {
     public suspend fun lookup(request: CacheLookupRequest): T?

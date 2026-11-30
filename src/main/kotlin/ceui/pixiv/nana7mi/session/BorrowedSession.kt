@@ -23,12 +23,22 @@ public interface FirstPageHooks {
     /** Invoked inside the serial lease once [BorrowedSession.acquireReady] yields a usable account. */
     public fun onAccountBorrowed(accountUid: Long) {}
 
-    /** Wraps the live borrowed-account request + cache store + post-processing. */
+    /**
+     * Wraps the live borrowed-account request. Completes before [BorrowedPageCache.store] and
+     * post-processing run.
+     */
     public suspend fun <T : Any> aroundBorrowedRequest(
         accountUid: Long,
         requestId: String?,
         block: suspend () -> T,
     ): T = block()
+
+    /**
+     * Invoked once a borrowed first page has resolved (either from cache with [fromCache]` == true`
+     * or from a live borrowed upstream request with [fromCache]` == false`). Never invoked for
+     * fallback responses.
+     */
+    public fun onBorrowedPageResult(fromCache: Boolean) {}
 
     /** Invoked when acquisition or renewal fails and the flow transitions to the fallback path. */
     public fun onFallback(reason: FallbackReason) {}
@@ -58,12 +68,22 @@ public interface NextPageHooks {
         block: suspend () -> T,
     ): T = block()
 
-    /** Wraps a live borrowed-account pagination request + cache store + post-processing. */
+    /**
+     * Wraps a live borrowed-account pagination request. Completes before [BorrowedPageCache.store]
+     * and post-processing run.
+     */
     public suspend fun <T : Any> aroundBorrowedRequest(
         accountUid: Long,
         requestId: String?,
         block: suspend () -> T,
     ): T = block()
+
+    /**
+     * Invoked once a borrowed pagination page has resolved (either from cache with
+     * [fromCache]` == true` or from a live borrowed upstream request with [fromCache]` == false`).
+     * Never invoked for direct non-borrowed pagination or terminal pagination endings.
+     */
+    public fun onBorrowedPageResult(fromCache: Boolean) {}
 
     public companion object {
         @JvmField
@@ -80,6 +100,7 @@ public interface NextPageHooks {
 public class FirstPageRequest<A : Any, T : Any> private constructor(
     public val requesterUid: Long,
     public val idempotencyEnabled: Boolean,
+    public val bypassCache: Boolean,
     public val serialStage: String,
     public val requestStage: String,
     public val cache: BorrowedPageCache<T>?,
@@ -93,6 +114,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
     public class Builder<A : Any, T : Any> {
         public var requesterUid: Long = 0L
         public var idempotencyEnabled: Boolean = true
+        public var bypassCache: Boolean = false
         public var serialStage: String = DEFAULT_SERIAL_STAGE
         public var requestStage: String = DEFAULT_REQUEST_STAGE
         public var cache: BorrowedPageCache<T>? = null
@@ -105,6 +127,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
 
         public fun requesterUid(uid: Long): Builder<A, T> = apply { this.requesterUid = uid }
         public fun idempotencyEnabled(enabled: Boolean): Builder<A, T> = apply { this.idempotencyEnabled = enabled }
+        public fun bypassCache(bypass: Boolean): Builder<A, T> = apply { this.bypassCache = bypass }
         public fun serialStage(stage: String): Builder<A, T> = apply { this.serialStage = stage }
         public fun requestStage(stage: String): Builder<A, T> = apply { this.requestStage = stage }
         public fun cache(cache: BorrowedPageCache<T>?): Builder<A, T> = apply { this.cache = cache }
@@ -132,6 +155,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
             return FirstPageRequest(
                 requesterUid = requesterUid,
                 idempotencyEnabled = idempotencyEnabled,
+                bypassCache = bypassCache,
                 serialStage = serialStage,
                 requestStage = requestStage,
                 cache = cache,
@@ -163,6 +187,7 @@ public class FirstPageRequest<A : Any, T : Any> private constructor(
 public class NextPageRequest<A : Any, T : Any> private constructor(
     public val requesterUid: Long,
     public val idempotencyEnabled: Boolean,
+    public val bypassCache: Boolean,
     public val serialStage: String,
     public val requestStage: String,
     public val cache: BorrowedPageCache<T>?,
@@ -177,6 +202,7 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
     public class Builder<A : Any, T : Any> {
         public var requesterUid: Long = 0L
         public var idempotencyEnabled: Boolean = true
+        public var bypassCache: Boolean = false
         public var serialStage: String = DEFAULT_SERIAL_STAGE
         public var requestStage: String = DEFAULT_REQUEST_STAGE
         public var cache: BorrowedPageCache<T>? = null
@@ -190,6 +216,7 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
 
         public fun requesterUid(uid: Long): Builder<A, T> = apply { this.requesterUid = uid }
         public fun idempotencyEnabled(enabled: Boolean): Builder<A, T> = apply { this.idempotencyEnabled = enabled }
+        public fun bypassCache(bypass: Boolean): Builder<A, T> = apply { this.bypassCache = bypass }
         public fun serialStage(stage: String): Builder<A, T> = apply { this.serialStage = stage }
         public fun requestStage(stage: String): Builder<A, T> = apply { this.requestStage = stage }
         public fun cache(cache: BorrowedPageCache<T>?): Builder<A, T> = apply { this.cache = cache }
@@ -221,6 +248,7 @@ public class NextPageRequest<A : Any, T : Any> private constructor(
             return NextPageRequest(
                 requesterUid = requesterUid,
                 idempotencyEnabled = idempotencyEnabled,
+                bypassCache = bypassCache,
                 serialStage = serialStage,
                 requestStage = requestStage,
                 cache = cache,

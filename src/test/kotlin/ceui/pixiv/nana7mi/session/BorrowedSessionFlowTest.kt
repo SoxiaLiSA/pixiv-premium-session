@@ -659,4 +659,279 @@ class BorrowedSessionFlowTest {
         assertEquals(1, lookupAttempts)
         assertTrue(observer.events.filterIsInstance<SessionEvent.RetryScheduled>().isEmpty())
     }
+
+    @Test
+    fun `first page bypassCache calls lookup for receipt, discards any cached page, borrows live, and stores after aroundBorrowedRequest`() = runTest {
+        val account = testBorrowedAccount(uid = 102L)
+        val trace = mutableListOf<String>()
+        val engine = buildEngine(
+            requestIds = listOf("req-bypass-1"),
+            dispatcher = { req ->
+                trace.add("dispatch:${req.requestId}")
+                AcquireResult.Success(account)
+            },
+        )
+        val session = engine.newSession()
+        val pageCache = object : BorrowedPageCache<StringBuilder> {
+            override suspend fun lookup(request: CacheLookupRequest): StringBuilder {
+                trace.add("lookup:bypass=${request.bypassCache}:id=${request.requestId}:page=${request.page.wire}")
+                // Even if an implementation mistakenly returns a cached page, bypass must ignore it.
+                return StringBuilder("stale-cached")
+            }
+
+            override fun store(request: CacheStoreRequest<StringBuilder>) {
+                trace.add(
+                    "store:bypass=${request.bypassCache}:id=${request.requestId}:page=${request.page.wire}:val=${request.value}",
+                )
+            }
+        }
+        val flowHooks = object : FirstPageHooks {
+            override fun onCacheHit(requestId: String?) {
+                trace.add("unexpected_on_cache_hit")
+            }
+
+            override suspend fun <T : Any> aroundBorrowedRequest(
+                accountUid: Long,
+                requestId: String?,
+                block: suspend () -> T,
+            ): T {
+                trace.add("around_start:$accountUid:$requestId")
+                val result = block()
+                trace.add("around_success_telemetry:$requestId")
+                return result
+            }
+
+            override fun onBorrowedPageResult(fromCache: Boolean) {
+                trace.add("origin:fromCache=$fromCache")
+            }
+        }
+
+        val page = session.executeFirstPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            bypassCache = true
+            cache = pageCache
+            hooks = flowHooks
+            postProcess { raw ->
+                trace.add("post_process:$raw")
+                // Mutate in place to verify store already saw the untouched raw response.
+                raw.append("+viewer")
+            }
+            fallback { error("unexpected fallback") }
+            request { access ->
+                trace.add("request:${access.uid}")
+                StringBuilder("raw-live")
+            }
+        }
+
+        assertEquals("raw-live+viewer", page.toString())
+        assertEquals(BorrowedSessionState.Active(account), session.state)
+        assertEquals(
+            listOf(
+                "lookup:bypass=true:id=req-bypass-1:page=first",
+                "dispatch:req-bypass-1",
+                "around_start:102:req-bypass-1",
+                "request:102",
+                "around_success_telemetry:req-bypass-1",
+                "store:bypass=true:id=req-bypass-1:page=first:val=raw-live",
+                "post_process:raw-live",
+                "origin:fromCache=false",
+            ),
+            trace,
+        )
+    }
+
+    @Test
+    fun `bypassCache with null requestId skips cache lookup completely and borrows live`() = runTest {
+        val account = testBorrowedAccount(uid = 102L)
+        var lookupCalls = 0
+        var storedBypass = false
+        var storedRequestId: String? = "unset"
+        val engine = buildEngine(dispatcher = { _ -> AcquireResult.Success(account) })
+        val session = engine.newSession()
+
+        val page = session.executeFirstPage {
+            requesterUid = 1L
+            idempotencyEnabled = false
+            bypassCache = true
+            cache = object : BorrowedPageCache<String> {
+                override suspend fun lookup(request: CacheLookupRequest): String? {
+                    lookupCalls++
+                    return "should-never-be-called"
+                }
+
+                override fun store(request: CacheStoreRequest<String>) {
+                    storedBypass = request.bypassCache
+                    storedRequestId = request.requestId
+                }
+            }
+            fallback { error("unexpected fallback") }
+            request { "live" }
+        }
+
+        assertEquals("live", page)
+        assertEquals(0, lookupCalls)
+        assertTrue(storedBypass)
+        assertNull(storedRequestId)
+    }
+
+    @Test
+    fun `next page bypassCache completes aroundBorrowedRequest before cache store and reports live origin`() = runTest {
+        val account = testBorrowedAccount(uid = 200L)
+        val trace = mutableListOf<String>()
+        val engine = buildEngine(
+            requestIds = listOf("req-p1", "req-p2"),
+            dispatcher = { _ -> AcquireResult.Success(account) },
+        )
+        val session = engine.newSession()
+
+        // Establish an Active session on page 1.
+        session.executeFirstPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            fallback { error("unexpected") }
+            request { "p1" }
+        }
+
+        var telemetryConfirmed = false
+        val nextCache = object : BorrowedPageCache<String> {
+            override suspend fun lookup(request: CacheLookupRequest): String {
+                trace.add("next_lookup:bypass=${request.bypassCache}:id=${request.requestId}")
+                return "stale-next-cached"
+            }
+
+            override fun store(request: CacheStoreRequest<String>) {
+                // Core 3.1.0 guarantee: aroundBorrowedRequest has already recorded telemetry.
+                assertTrue("telemetry must be settled before store runs", telemetryConfirmed)
+                trace.add("next_store:bypass=${request.bypassCache}:id=${request.requestId}:val=${request.value}")
+            }
+        }
+        val nextHooks = object : NextPageHooks {
+            override suspend fun <T : Any> aroundBorrowedRequest(
+                accountUid: Long,
+                requestId: String?,
+                block: suspend () -> T,
+            ): T {
+                trace.add("next_around_start:$accountUid:$requestId")
+                val result = block()
+                telemetryConfirmed = true
+                trace.add("next_around_telemetry_ready:$requestId")
+                return result
+            }
+
+            override fun onBorrowedPageResult(fromCache: Boolean) {
+                trace.add("next_origin:fromCache=$fromCache")
+            }
+        }
+
+        val page2 = session.executeNextPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            bypassCache = true
+            cache = nextCache
+            hooks = nextHooks
+            postProcess { "$it+viewer" }
+            directRequest { error("unexpected direct") }
+            endPagination { error("unexpected end") }
+            request {
+                trace.add("next_request")
+                "raw-p2"
+            }
+        }
+
+        assertEquals("raw-p2+viewer", page2)
+        assertEquals(
+            listOf(
+                "next_lookup:bypass=true:id=req-p2",
+                "next_around_start:200:req-p2",
+                "next_request",
+                "next_around_telemetry_ready:req-p2",
+                "next_store:bypass=true:id=req-p2:val=raw-p2",
+                "next_origin:fromCache=false",
+            ),
+            trace,
+        )
+    }
+
+    @Test
+    fun `onBorrowedPageResult reports cache hits and stays silent on fallback, direct, and ended pagination`() = runTest {
+        val origins = mutableListOf<String>()
+        val engine = buildEngine(dispatcher = { _ -> AcquireResult.NoAccount })
+
+        // 1) Cache hit on first page and next page -> both report fromCache=true
+        val cachedSession = engine.newSession()
+        val hitCache = object : BorrowedPageCache<String> {
+            override suspend fun lookup(request: CacheLookupRequest): String = "cached-${request.page.wire}"
+            override fun store(request: CacheStoreRequest<String>) {}
+        }
+        cachedSession.executeFirstPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            cache = hitCache
+            hooks = object : FirstPageHooks {
+                override fun onBorrowedPageResult(fromCache: Boolean) {
+                    origins.add("first:$fromCache")
+                }
+            }
+            fallback { error("unexpected") }
+            request { error("unexpected") }
+        }
+        cachedSession.executeNextPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            cache = hitCache
+            hooks = object : NextPageHooks {
+                override fun onBorrowedPageResult(fromCache: Boolean) {
+                    origins.add("next:$fromCache")
+                }
+            }
+            directRequest { error("unexpected") }
+            endPagination { error("unexpected") }
+            request { error("unexpected") }
+        }
+        assertEquals(listOf("first:true", "next:true"), origins)
+
+        // 2) Fallback first page + Idle direct next page -> never calls onBorrowedPageResult
+        origins.clear()
+        val fallbackSession = engine.newSession()
+        fallbackSession.executeFirstPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            hooks = object : FirstPageHooks {
+                override fun onBorrowedPageResult(fromCache: Boolean) {
+                    origins.add("unexpected-first:$fromCache")
+                }
+            }
+            fallback { "preview" }
+            request { error("unexpected") }
+        }
+        fallbackSession.executeNextPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            hooks = object : NextPageHooks {
+                override fun onBorrowedPageResult(fromCache: Boolean) {
+                    origins.add("unexpected-next:$fromCache")
+                }
+            }
+            directRequest { "direct-p2" }
+            endPagination { error("unexpected") }
+            request { error("unexpected") }
+        }
+        assertTrue(origins.isEmpty())
+
+        // 3) CachedCursor handoff failure -> endPagination, never calls onBorrowedPageResult
+        cachedSession.executeNextPage {
+            requesterUid = 1L
+            idempotencyEnabled = true
+            hooks = object : NextPageHooks {
+                override fun onBorrowedPageResult(fromCache: Boolean) {
+                    origins.add("unexpected-ended:$fromCache")
+                }
+            }
+            directRequest { error("unexpected") }
+            endPagination { "ended" }
+            request { error("unexpected") }
+        }
+        assertTrue(origins.isEmpty())
+    }
 }

@@ -74,16 +74,28 @@ public class JavaInteropTest {
                 .requestId("req-1")
                 .source(BorrowSource.SHAFT_GITHUB_RELEASE)
                 .page(SearchCachePage.FIRST)
+                .bypassCache(true)
                 .build();
         assertEquals(42L, lookupRequest.getRequesterUid());
         assertEquals(SearchCachePage.FIRST, lookupRequest.getPage());
+        assertTrue(lookupRequest.getBypassCache());
 
         CacheStoreRequest<String> storeRequest = CacheStoreRequest.builder("page-1")
                 .requesterUid(42L)
+                .requestId("req-1")
                 .source(BorrowSource.SHAFT_GITHUB_RELEASE)
                 .page(SearchCachePage.FIRST)
+                .bypassCache(true)
                 .build();
         assertEquals("page-1", storeRequest.getValue());
+        assertEquals("req-1", storeRequest.getRequestId());
+        assertTrue(storeRequest.getBypassCache());
+
+        SearchCacheFillReceipt receipt = SearchCacheFillReceipt.of(42L, "secret-receipt");
+        assertTrue(receipt.matchesRequester(42L));
+        assertFalse(receipt.matchesRequester(99L));
+        assertFalse(receipt.toString().contains("secret-receipt"));
+        assertNull(SearchCacheFillReceipt.ofOrNull(0L, "secret-receipt"));
 
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("word", "pixiv");
