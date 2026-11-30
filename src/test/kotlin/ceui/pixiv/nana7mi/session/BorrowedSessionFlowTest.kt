@@ -61,12 +61,12 @@ class BorrowedSessionFlowTest {
         )
         val session = engine.newSession()
         val pageCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String {
-                trace.add("cache_lookup:$requestId")
+            override suspend fun lookup(request: CacheLookupRequest): String {
+                trace.add("cache_lookup:${request.requesterUid}:${request.page.wire}:${request.requestId}")
                 return "raw-cached"
             }
 
-            override fun store(page: String) {
+            override fun store(request: CacheStoreRequest<String>) {
                 trace.add("unexpected_store")
             }
         }
@@ -106,7 +106,7 @@ class BorrowedSessionFlowTest {
         )
         assertEquals(
             listOf(
-                "cache_lookup:req-first",
+                "cache_lookup:1:first:req-first",
                 "on_cache_hit:req-first",
                 "flow_start",
                 "around_cache_hit:req-first",
@@ -129,13 +129,16 @@ class BorrowedSessionFlowTest {
         )
         val session = engine.newSession()
         val pageCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String? {
-                seenIds.add("lookup:$requestId:${source.id}")
+            override suspend fun lookup(request: CacheLookupRequest): String? {
+                seenIds.add("lookup:${request.requesterUid}:${request.page.wire}:${request.requestId}:${request.source.id}")
                 return null
             }
 
-            override fun store(page: String) {
-                storedPages.add(page)
+            override fun store(request: CacheStoreRequest<String>) {
+                assertEquals(1L, request.requesterUid)
+                assertEquals(SearchCachePage.FIRST, request.page)
+                assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, request.source)
+                storedPages.add(request.value)
             }
         }
         val flowHooks = object : FirstPageHooks {
@@ -165,7 +168,7 @@ class BorrowedSessionFlowTest {
         assertEquals(listOf("raw-from-102"), storedPages)
         assertEquals(
             listOf(
-                "lookup:req-first:shaft-github-release",
+                "lookup:1:first:req-first:shaft-github-release",
                 "dispatch:req-first:shaft-github-release",
                 "hook:102:req-first",
             ),
@@ -257,8 +260,12 @@ class BorrowedSessionFlowTest {
         val session = engine.newSession()
 
         val firstCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String = "cached-p1"
-            override fun store(page: String) {}
+            override suspend fun lookup(request: CacheLookupRequest): String {
+                assertEquals(1L, request.requesterUid)
+                assertEquals(SearchCachePage.FIRST, request.page)
+                return "cached-p1"
+            }
+            override fun store(request: CacheStoreRequest<String>) {}
         }
         val page1: String = session.executeFirstPage {
             requesterUid = 1L
@@ -273,13 +280,17 @@ class BorrowedSessionFlowTest {
         val nextStored = mutableListOf<String>()
         var hookEventId: String? = null
         val nextCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String? {
-                assertEquals("next-page-req", requestId)
+            override suspend fun lookup(request: CacheLookupRequest): String? {
+                assertEquals(1L, request.requesterUid)
+                assertEquals(SearchCachePage.NEXT, request.page)
+                assertEquals("next-page-req", request.requestId)
                 return null
             }
 
-            override fun store(page: String) {
-                nextStored.add(page)
+            override fun store(request: CacheStoreRequest<String>) {
+                assertEquals(1L, request.requesterUid)
+                assertEquals(SearchCachePage.NEXT, request.page)
+                nextStored.add(request.value)
             }
         }
         val nextHooks = object : NextPageHooks {
@@ -332,8 +343,8 @@ class BorrowedSessionFlowTest {
             requesterUid = 1L
             idempotencyEnabled = false
             cache = object : BorrowedPageCache<String> {
-                override suspend fun lookup(requestId: String?, source: BorrowSource): String = error("must not touch cache")
-                override fun store(page: String) {}
+                override suspend fun lookup(request: CacheLookupRequest): String = error("must not touch cache")
+                override fun store(request: CacheStoreRequest<String>) {}
             }
             directRequest { error("must not call directRequest") }
             endPagination { reason ->
@@ -400,12 +411,12 @@ class BorrowedSessionFlowTest {
             requesterUid = 1L
             idempotencyEnabled = false
             cache = object : BorrowedPageCache<String> {
-                override suspend fun lookup(requestId: String?, source: BorrowSource): String? {
-                    lookupId = requestId
+                override suspend fun lookup(request: CacheLookupRequest): String? {
+                    lookupId = request.requestId
                     return null
                 }
 
-                override fun store(page: String) {}
+                override fun store(request: CacheStoreRequest<String>) {}
             }
             fallback { "fb" }
             request { "ok" }
@@ -425,10 +436,10 @@ class BorrowedSessionFlowTest {
         )
         val session = engine.newSession()
         val brokenCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String? =
+            override suspend fun lookup(request: CacheLookupRequest): String? =
                 throw IllegalStateException("cache lookup exploded")
 
-            override fun store(page: String) {
+            override fun store(request: CacheStoreRequest<String>) {
                 throw IllegalStateException("cache store exploded")
             }
         }
@@ -457,8 +468,8 @@ class BorrowedSessionFlowTest {
         )
         val session = engine.newSession()
         val ioBrokenCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String? = throw IOException("cache network down")
-            override fun store(page: String) = throw IOException("cache disk full")
+            override suspend fun lookup(request: CacheLookupRequest): String? = throw IOException("cache network down")
+            override fun store(request: CacheStoreRequest<String>) = throw IOException("cache disk full")
         }
 
         val page = session.executeFirstPage {
@@ -478,12 +489,12 @@ class BorrowedSessionFlowTest {
     fun `closed engine and denied access policy skip cache lookup before falling back`() = runTest {
         var cacheLookups = 0
         val spyCache = object : BorrowedPageCache<String> {
-            override suspend fun lookup(requestId: String?, source: BorrowSource): String {
+            override suspend fun lookup(request: CacheLookupRequest): String {
                 cacheLookups++
                 return "should-not-hit"
             }
 
-            override fun store(page: String) {}
+            override fun store(request: CacheStoreRequest<String>) {}
         }
 
         // 1) Denied access policy skips cache on first page
@@ -581,5 +592,71 @@ class BorrowedSessionFlowTest {
 
         allowFallbackFinish.countDown()
         assertEquals("slow-fallback", withTimeout(1_000L) { firstJob.await() })
+    }
+
+    @Test
+    fun `idempotent cache lookup retries one transient IO failure using engine retryExecutor`() = runTest {
+        val observer = RecordingSessionObserver()
+        var lookupAttempts = 0
+        val engine = buildEngine(
+            observer = observer,
+            dispatcher = { error("must not dispatch after retried cache hit") },
+        )
+        val flakyCache = object : BorrowedPageCache<String> {
+            override suspend fun lookup(request: CacheLookupRequest): String {
+                lookupAttempts++
+                if (lookupAttempts == 1) throw IOException("transient reset")
+                return "cached-after-retry"
+            }
+
+            override fun store(request: CacheStoreRequest<String>) {}
+        }
+
+        val page = engine.newSession().executeFirstPage {
+            requesterUid = 99L
+            idempotencyEnabled = true
+            requestStage = "official_search"
+            cache = flakyCache
+            fallback { error("unexpected fallback") }
+            request { error("unexpected live request") }
+        }
+
+        assertEquals("cached-after-retry", page)
+        assertEquals(2, lookupAttempts)
+        val retries = observer.events.filterIsInstance<SessionEvent.RetryScheduled>()
+        assertEquals(1, retries.size)
+        assertEquals("official_search_cache_lookup", retries.single().stage)
+    }
+
+    @Test
+    fun `legacy cache lookup with null requestId never retries transient IO failure`() = runTest {
+        val observer = RecordingSessionObserver()
+        val account = testBorrowedAccount(uid = 102L)
+        var lookupAttempts = 0
+        val engine = buildEngine(
+            observer = observer,
+            dispatcher = { _ -> AcquireResult.Success(account) },
+        )
+        val flakyCache = object : BorrowedPageCache<String> {
+            override suspend fun lookup(request: CacheLookupRequest): String? {
+                lookupAttempts++
+                throw IOException("transient reset")
+            }
+
+            override fun store(request: CacheStoreRequest<String>) {}
+        }
+
+        val page = engine.newSession().executeFirstPage {
+            requesterUid = 99L
+            idempotencyEnabled = false
+            requestStage = "official_search"
+            cache = flakyCache
+            fallback { error("unexpected fallback") }
+            request { "live-after-miss" }
+        }
+
+        assertEquals("live-after-miss", page)
+        assertEquals(1, lookupAttempts)
+        assertTrue(observer.events.filterIsInstance<SessionEvent.RetryScheduled>().isEmpty())
     }
 }

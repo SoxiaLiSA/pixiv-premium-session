@@ -187,11 +187,16 @@ public fun interface AuthFailureClassifier {
 /**
  * Optional cache-aside port for one borrowed page operation (first page or pagination).
  *
- * [lookup] must never fail the caller's request (return `null` on miss or error, while still
- * propagating [kotlinx.coroutines.CancellationException]). [store] is invoked only after a live
- * borrowed-account request succeeds — never for fallback or direct-account responses.
+ * [lookup] receives a [CacheLookupRequest] carrying the flow's `requesterUid`, optional
+ * idempotency `requestId`, originating [BorrowSource], and [SearchCachePage]. When `requestId` is
+ * non-null, the session wraps [lookup] with the engine's bounded [NetworkRetryExecutor]; throwing a
+ * retryable transport exception allows automatic retry, and any residual exception is isolated and
+ * degraded to a cache miss (while [kotlinx.coroutines.CancellationException] always propagates).
+ *
+ * [store] receives a [CacheStoreRequest] and is invoked only after a live borrowed-account request
+ * succeeds — never for fallback or direct-account responses.
  */
 public interface BorrowedPageCache<T : Any> {
-    public suspend fun lookup(requestId: String?, source: BorrowSource): T?
-    public fun store(page: T)
+    public suspend fun lookup(request: CacheLookupRequest): T?
+    public fun store(request: CacheStoreRequest<T>)
 }

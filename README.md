@@ -6,7 +6,10 @@
 
 - 强制借号来源归属（`BorrowSource`：区分精确渠道/构建标识 `id` 与归属应用 `app`，透传派发、缓存查询与观测事件）
 - 最小权限凭据视图（`BorrowedAccess`：业务请求回调只拿到 `uid` / `accessToken` / `authorizationHeader()` / `expiresAtMs`，接触不到 `refreshToken` 或宿主 `payload` / 号主 PII）
+- 跨客户端共享搜索缓存协议（`SearchCacheProtocol` 规范 SHA-256 Key、TTL 分档与防凭据泄露的 `isSafePixivNextUrl` 校验 + `SearchCacheFillReceiptStore` 一次性回填凭证协调 + `CacheLookupRequest` / `CacheStoreRequest` 自动透传 `requesterUid` 与有界重试）
 - 账号派发、缓存游标延迟借号（含 HTTP 409 重放窗口过期换新 `requestId`）
+- 借号搜索路由与回退决策（`PixivSearchRouting` / `PixivSearchSorts`：非会员人气排序 vs 收藏数区间筛选的借号与回退分流）
+- Pixiv OAuth 400 过期匹配器（`PixivOAuthFailureMatcher`：零 HTTP 客户端依赖、惰性读取错误体）
 - 主动续期（服务端标记过期 / 本地过期窗口到期）与被动续期（上游返回 token 失效后刷新并重试一次）
 - OAuth 刷新轮转后的 `NonCancellable` 持久化前置校验（落盘失败则拒绝继续，避免刷新后新 token 丢失）
 - 进程级 FIFO 串行租约（外层协程取消时仍等待在途阻塞刷新与落盘退出后再释放信号量）
@@ -34,13 +37,13 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.SoxiaLiSA:pixiv-premium-session:2.0.0")
+    implementation("com.github.SoxiaLiSA:pixiv-premium-session:3.0.0")
 }
 ```
 
 > 包名：`ceui.pixiv.nana7mi.session`。  
-> 最低要求：JVM 11+ / Android `minSdk 21+`（需 Kotlin Coroutines 环境）。  
-> 从 `1.0.0` 升级的用户请参见 [第 8 节：从 1.0.0 迁移到 2.0.0](#8-从-100-迁移到-200)。
+> 最低要求：JVM 11+ / Android `minSdk 21+`（需 Kotlin Coroutines 环境；使用 `LocalDate` 需 API 26+ 或 `coreLibraryDesugaring`）。  
+> 从 `2.0.0` 升级的用户请参见 [第 8 节：从 2.0.0 迁移到 3.0.0](#8-从-200-迁移到-300)。
 
 ---
 
@@ -117,6 +120,7 @@ import ceui.pixiv.nana7mi.session.BorrowSource
 import ceui.pixiv.nana7mi.session.BorrowedAccount
 import ceui.pixiv.nana7mi.session.MembershipPolicy
 import ceui.pixiv.nana7mi.session.Nana7miSessionEngine
+import ceui.pixiv.nana7mi.session.PixivOAuthFailureMatcher
 import ceui.pixiv.nana7mi.session.RateLimitInfo
 import ceui.pixiv.nana7mi.session.RefreshedTokens
 import ceui.pixiv.nana7mi.session.SessionAccessPolicy
@@ -233,10 +237,11 @@ fun createEngine(
     // 4. 持久化上报端口：生产环境必须使用磁盘持久化 Outbox（见第 6 节说明）
     reportStore = durableOutbox
 
-    // 5. 被动刷新触发条件：只对「access token 过期」返回 true，不要把普通 400/403 误判进来
-    authFailureClassifier = AuthFailureClassifier { error ->
-        isUpstreamAccessTokenExpired(error)
-    }
+    // 5. 被动刷新触发条件：直接使用 PixivOAuthFailureMatcher，仅在 HTTP 400 时懒读 errorBody
+    authFailureClassifier = PixivOAuthFailureMatcher.classifier(
+        httpStatus = { (it as? HttpException)?.code() },
+        errorBody = { (it as HttpException).response()?.errorBody()?.string() },
+    )
 
     // 6. 可选：构建渠道或运行时门禁
     accessPolicy = SessionAccessPolicy {
@@ -249,30 +254,75 @@ fun createEngine(
 }
 ```
 
-### 4.2 缓存端口示例（`BorrowedPageCache`）
+### 4.2 缓存端口示例（`BorrowedPageCache` + `SearchCacheProtocol` + `SearchCacheFillReceiptStore`）
 
-若接入服务端共享搜索缓存，实现 `BorrowedPageCache<T>` 时 `lookup` 会收到与派发一致的 `source: BorrowSource`，可用于按来源计费与归因：
+若接入服务端共享搜索缓存，使用 `SearchCacheProtocol` 生成跨客户端一致的 SHA-256 Key 与 TTL，并校验 `isSafePixivNextUrl` 防止借用凭据泄露；使用 `SearchCacheFillReceiptStore` 管理一次性回填凭证。`lookup` 收到带 `requesterUid` / `requestId` / `source` / `page` 的 `CacheLookupRequest`，且在 `requestId != null` 时由引擎自动复用 `retryExecutor` 重试瞬时传输错误：
 
 ```kotlin
-import ceui.pixiv.nana7mi.session.BorrowSource
 import ceui.pixiv.nana7mi.session.BorrowedPageCache
+import ceui.pixiv.nana7mi.session.CacheLookupRequest
+import ceui.pixiv.nana7mi.session.CacheStoreRequest
+import ceui.pixiv.nana7mi.session.SearchCacheFillReceiptStore
+import ceui.pixiv.nana7mi.session.SearchCacheKind
+import ceui.pixiv.nana7mi.session.SearchCacheProtocol
 
 class RemoteSearchPageCache(
-    private val requesterUid: Long,
+    private val kind: SearchCacheKind,
     private val cacheKey: String,
+    private val maxAgeMs: Long,
+    private val receipts: SearchCacheFillReceiptStore,
 ) : BorrowedPageCache<SearchPage> {
-    override suspend fun lookup(requestId: String?, source: BorrowSource): SearchPage? =
-        cacheApi.lookup(
-            uid = requesterUid,
+    override suspend fun lookup(request: CacheLookupRequest): SearchPage? {
+        if (request.requesterUid <= 0L) return null
+        receipts.invalidate(request.requesterUid, kind, cacheKey)
+        val resp = cacheApi.lookup(
+            uid = request.requesterUid,
+            kind = kind.wire,
             key = cacheKey,
-            requestId = requestId,
-            source = source.id,
-            app = source.app,
+            maxAgeMs = maxAgeMs,
+            page = request.page.wire,
+            requestId = request.requestId,
+            source = request.source.id,
+            app = request.source.app,
         )
+        val decoded = resp.decodeOrNull()?.takeIf { SearchCacheProtocol.isSafePixivNextUrl(it.nextUrl) }
+        if (decoded == null && resp.hit == false && request.requestId != null) {
+            receipts.record(request.requesterUid, kind, cacheKey, resp.storeToken)
+        }
+        return decoded
+    }
 
-    override fun store(page: SearchPage) {
+    override fun store(request: CacheStoreRequest<SearchPage>) {
+        val token = receipts.consume(request.requesterUid, kind, cacheKey) ?: return
         // 仅在真实借号请求成功后触发，绝不会写入 fallback / directRequest 的结果
-        cacheApi.storeAsync(requesterUid, cacheKey, page)
+        cacheApi.storeAsync(request.requesterUid, kind.wire, cacheKey, request.value, token)
+    }
+}
+```
+
+### 4.2.1 搜索借号路由决策（`PixivSearchRouting`）
+
+在调用 `BorrowedSession.executeFirstPage` 之前，使用 `PixivSearchRouting.decide(...)` 统一决定首屏走普通直连、热度预览还是借号官方搜索（以及借号失败时的回退目标）：
+
+```kotlin
+when (val decision = PixivSearchRouting.decide(
+    isPremium = viewerIsPremium,
+    sortType = sortType,
+    bookmarkMin = bookmarkMin,
+    bookmarkMax = bookmarkMax,
+    borrowingEnabled = remoteBorrowingEnabled,
+)) {
+    SearchRouteDecision.PlainSearch -> plainSearchRequest()
+    is SearchRouteDecision.PopularPreview -> popularPreviewRequest(decision.reason.wire)
+    is SearchRouteDecision.BorrowedOfficial -> session.executeFirstPage {
+        // ...
+        fallback {
+            when (decision.fallbackTarget) {
+                BorrowFallbackTarget.POPULAR_PREVIEW -> popularPreviewRequest(it.code)
+                BorrowFallbackTarget.PLAIN_SEARCH -> plainSearchRequest()
+            }
+        }
+        request { access -> officialSearchRequest(access.authorizationHeader()) }
     }
 }
 ```
@@ -427,12 +477,24 @@ stateDiagram-v2
 
 本库以 **Kotlin Coroutines 为主入口**：
 
-- **纯 Java 可直接流式使用的部分**：不可变配置与值对象及其 Builder / 工厂方法（`BorrowSource` 常量与 `of` / `shaft` / `variant` / `deriveApp` / `builder()`、`DispatchRequest.builder()`、`BorrowedAccess.of(...)`、`NetworkRetryPolicy.builder()`、`BorrowedAccount.builder(payload)`、`RateLimitInfo.builder()`、`RefreshedTokens.builder()`、`Nana7miSessionConfig.builder()`、`Nana7miSessionEngine.builder()` / 构造与 `try-with-resources` 关闭、`FirstPageRequest.builder()`、`NextPageRequest.builder()`、`SessionAccessPolicy.denied(...)`、`MembershipPolicy.attribute` / `merge`、`SessionObserver.composite`、`InMemoryAccountReportStore`）。验证见 `src/test/java/ceui/pixiv/nana7mi/session/JavaInteropTest.java`。
+- **纯 Java 可直接流式使用的部分**：不可变配置与值对象及其 Builder / 工厂方法（`BorrowSource` 常量与 `of` / `shaft` / `variant` / `deriveApp` / `builder()`、`DispatchRequest.builder()`、`CacheLookupRequest.builder()`、`CacheStoreRequest.builder(value)`、`BorrowedAccess.of(...)`、`NetworkRetryPolicy.builder()`、`BorrowedAccount.builder(payload)`、`RateLimitInfo.builder()`、`RefreshedTokens.builder()`、`Nana7miSessionConfig.builder()`、`Nana7miSessionEngine.builder()` / 构造与 `try-with-resources` 关闭、`FirstPageRequest.builder()`、`NextPageRequest.builder()`、`SessionAccessPolicy.denied(...)`、`MembershipPolicy.attribute` / `merge`、`SearchCacheProtocol`、`SearchCacheFillReceiptStore`、`PixivSearchRouting.decide(...)`、`PixivOAuthFailureMatcher`、`SessionObserver.composite`、`InMemoryAccountReportStore`）。验证见 `src/test/java/ceui/pixiv/nana7mi/session/JavaInteropTest.java`。
 - **需要 Kotlin 协程的部分**：`AccountDispatcher.dispatch`、`AccountTokenRefresher.refresh`、`AccountReportStore.*`、`BorrowedPageCache.lookup`（`store` 为同步方法）以及 `BorrowedSession` 的执行方法均为 Kotlin `suspend` 函数，面向 Kotlin 协程调用方设计；从纯 Java 直接调用会暴露 `Continuation` 参数，不建议在纯 Java 代码里直接实现异步端口。
 
 ---
 
-## 8. 从 1.0.0 迁移到 2.0.0
+## 8. 从 2.0.0 迁移到 3.0.0
+
+`3.0.0` 将共享搜索缓存协议（Key / TTL / `next_url` 安全校验 / 一次性回填凭证协调）、借号搜索路由决策与 Pixiv OAuth 400 匹配器下沉至纯 JVM 核心库，并升级 `BorrowedPageCache` 签名以透传 `requesterUid` 与页类型、自动复用引擎 `retryExecutor`：
+
+| 变更点 | 2.0.0 | 3.0.0 |
+|---|---|---|
+| `BorrowedPageCache.lookup` | `lookup(requestId: String?, source: BorrowSource)` | `lookup(request: CacheLookupRequest)`（含 `requesterUid` / `requestId` / `source` / `page`；`requestId != null` 时由引擎自动有界重试） |
+| `BorrowedPageCache.store` | `store(page: T)` | `store(request: CacheStoreRequest<T>)`（含 `requesterUid` / `source` / `page` / `value`） |
+| 共享搜索缓存规范 | 宿主各自实现 | `SearchCacheProtocol`（`firstPageKey` / `nextPageKey` / `maxAgeMsFor` / `isSafePixivNextUrl`）+ `SearchCacheFillReceiptStore` |
+| 搜索借号路由决策 | 宿主各自编写 | `PixivSearchRouting.decide(...)` + `PixivSearchSorts` |
+| Pixiv OAuth 400 过期识别 | 宿主手写字符串匹配 | `PixivOAuthFailureMatcher.classifier(...)` / `isAccessTokenExpired(...)` |
+
+### 历史迁移：1.0.0 → 2.0.0
 
 `2.0.0` 引入了强制来源归属与最小权限凭据视图，升级时需同步调整以下 5 处签名：
 

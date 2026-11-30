@@ -6,7 +6,10 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.time.LocalDate;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.junit.Test;
 
 /**
@@ -65,6 +68,44 @@ public class JavaInteropTest {
                 .build();
         assertEquals(42L, dispatchRequest.getRequesterUid());
         assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, dispatchRequest.getSource());
+
+        CacheLookupRequest lookupRequest = CacheLookupRequest.builder()
+                .requesterUid(42L)
+                .requestId("req-1")
+                .source(BorrowSource.SHAFT_GITHUB_RELEASE)
+                .page(SearchCachePage.FIRST)
+                .build();
+        assertEquals(42L, lookupRequest.getRequesterUid());
+        assertEquals(SearchCachePage.FIRST, lookupRequest.getPage());
+
+        CacheStoreRequest<String> storeRequest = CacheStoreRequest.builder("page-1")
+                .requesterUid(42L)
+                .source(BorrowSource.SHAFT_GITHUB_RELEASE)
+                .page(SearchCachePage.FIRST)
+                .build();
+        assertEquals("page-1", storeRequest.getValue());
+
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("word", "pixiv");
+        params.put("sort", PixivSearchSorts.POPULAR_DESC);
+        String key = SearchCacheProtocol.firstPageKey(SearchCacheKind.ILLUST, params);
+        assertEquals(64, key.length());
+        assertEquals(
+                SearchCacheProtocol.MAX_AGE_STABLE_MS,
+                SearchCacheProtocol.maxAgeMsFor(PixivSearchSorts.POPULAR_DESC, null, null, LocalDate.of(2026, 9, 28))
+        );
+        assertTrue(SearchCacheProtocol.isSafePixivNextUrl("https://app-api.pixiv.net/v1/search/illust?offset=30"));
+        assertFalse(SearchCacheProtocol.isSafePixivNextUrl("https://attacker.example/steal"));
+
+        SearchCacheFillReceiptStore receiptStore = new SearchCacheFillReceiptStore();
+        assertTrue(receiptStore.record(42L, SearchCacheKind.ILLUST, key, "receipt-1"));
+        assertEquals("receipt-1", receiptStore.consume(42L, SearchCacheKind.ILLUST, key));
+        assertNull(receiptStore.consume(42L, SearchCacheKind.ILLUST, key));
+
+        SearchRouteDecision route = PixivSearchRouting.decide(false, PixivSearchSorts.POPULAR_DESC, null, null, true);
+        assertEquals(new SearchRouteDecision.BorrowedOfficial(BorrowFallbackTarget.POPULAR_PREVIEW), route);
+        assertTrue(PixivOAuthFailureMatcher.isAccessTokenExpired(400, PixivOAuthFailureMatcher.OAUTH_PROCESS_ERROR));
+        assertFalse(PixivOAuthFailureMatcher.isAccessTokenExpired(401, PixivOAuthFailureMatcher.OAUTH_PROCESS_ERROR));
 
         InMemoryAccountReportStore<String> store = new InMemoryAccountReportStore<>();
         Nana7miSessionConfig<String> config = Nana7miSessionConfig.<String>builder()

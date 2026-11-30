@@ -9,7 +9,9 @@ import ceui.pixiv.nana7mi.session.BorrowedAccountUnavailableException
 import ceui.pixiv.nana7mi.session.BorrowedPageCache
 import ceui.pixiv.nana7mi.session.BorrowedSession
 import ceui.pixiv.nana7mi.session.BorrowedSessionState
+import ceui.pixiv.nana7mi.session.CacheLookupRequest
 import ceui.pixiv.nana7mi.session.CacheOperation
+import ceui.pixiv.nana7mi.session.CacheStoreRequest
 import ceui.pixiv.nana7mi.session.DispatchRequest
 import ceui.pixiv.nana7mi.session.ExecutionLease
 import ceui.pixiv.nana7mi.session.FallbackReason
@@ -22,6 +24,7 @@ import ceui.pixiv.nana7mi.session.NextPageRequest
 import ceui.pixiv.nana7mi.session.PaginationEndReason
 import ceui.pixiv.nana7mi.session.RenewalReason
 import ceui.pixiv.nana7mi.session.ReportDeliveryOutcome
+import ceui.pixiv.nana7mi.session.SearchCachePage
 import ceui.pixiv.nana7mi.session.SerialExecutionCoordinator
 import ceui.pixiv.nana7mi.session.SessionEvent
 import ceui.pixiv.nana7mi.session.TokenRefreshOutcome
@@ -285,7 +288,13 @@ internal class DefaultBorrowedSession<A : Any>(
             null
         }
 
-        val cached = safeCacheLookup(request.cache, firstRequestId, request.requestStage)
+        val cached = safeCacheLookup(
+            cache = request.cache,
+            requesterUid = request.requesterUid,
+            requestId = firstRequestId,
+            page = SearchCachePage.FIRST,
+            stage = request.requestStage,
+        )
         if (cached != null) {
             markCursorFromCache(firstRequestId, request.idempotencyEnabled)
             request.hooks.onCacheHit(firstRequestId)
@@ -320,7 +329,13 @@ internal class DefaultBorrowedSession<A : Any>(
                             successDetails = request.successDetails,
                             request = request.request,
                         )
-                        safeCacheStore(request.cache, raw, request.requestStage)
+                        safeCacheStore(
+                            cache = request.cache,
+                            requesterUid = request.requesterUid,
+                            page = SearchCachePage.FIRST,
+                            value = raw,
+                            stage = request.requestStage,
+                        )
                         request.postProcess(raw)
                     }
                     FirstPageOutcome.Completed(page)
@@ -380,7 +395,13 @@ internal class DefaultBorrowedSession<A : Any>(
         }
 
         val cached = if (allowCacheLookup) {
-            safeCacheLookup(request.cache, nextRequestId, request.requestStage)
+            safeCacheLookup(
+                cache = request.cache,
+                requesterUid = request.requesterUid,
+                requestId = nextRequestId,
+                page = SearchCachePage.NEXT,
+                stage = request.requestStage,
+            )
         } else {
             null
         }
@@ -439,7 +460,13 @@ internal class DefaultBorrowedSession<A : Any>(
                         successDetails = request.successDetails,
                         request = request.request,
                     )
-                    safeCacheStore(request.cache, raw, request.requestStage)
+                    safeCacheStore(
+                        cache = request.cache,
+                        requesterUid = request.requesterUid,
+                        page = SearchCachePage.NEXT,
+                        value = raw,
+                        stage = request.requestStage,
+                    )
                     request.postProcess(raw)
                 }
                 NextPageOutcome.Completed(page)
@@ -499,12 +526,27 @@ internal class DefaultBorrowedSession<A : Any>(
 
     private suspend fun <T : Any> safeCacheLookup(
         cache: BorrowedPageCache<T>?,
+        requesterUid: Long,
         requestId: String?,
+        page: SearchCachePage,
         stage: String,
     ): T? {
         if (cache == null) return null
+        val lookupRequest = CacheLookupRequest.create {
+            this.requesterUid = requesterUid
+            this.requestId = requestId
+            this.source = config.borrowSource
+            this.page = page
+        }
         return try {
-            cache.lookup(requestId, config.borrowSource)
+            if (requestId == null) {
+                // Legacy backends without requestId idempotency cannot deduplicate metered hits.
+                cache.lookup(lookupRequest)
+            } else {
+                retryExecutor.execute("${stage}_cache_lookup") {
+                    cache.lookup(lookupRequest)
+                }
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (error: Exception) {
@@ -515,12 +557,19 @@ internal class DefaultBorrowedSession<A : Any>(
 
     private fun <T : Any> safeCacheStore(
         cache: BorrowedPageCache<T>?,
-        page: T,
+        requesterUid: Long,
+        page: SearchCachePage,
+        value: T,
         stage: String,
     ) {
         if (cache == null) return
+        val storeRequest = CacheStoreRequest.create(value) {
+            this.requesterUid = requesterUid
+            this.source = config.borrowSource
+            this.page = page
+        }
         try {
-            cache.store(page)
+            cache.store(storeRequest)
         } catch (ce: CancellationException) {
             throw ce
         } catch (error: Exception) {
