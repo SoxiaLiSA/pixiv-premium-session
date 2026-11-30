@@ -37,13 +37,13 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.SoxiaLiSA:pixiv-premium-session:3.1.0")
+    implementation("com.github.SoxiaLiSA:pixiv-premium-session:3.1.1")
 }
 ```
 
 > 包名：`ceui.pixiv.nana7mi.session`。  
 > 最低要求：JVM 11+ / Android `minSdk 21+`（需 Kotlin Coroutines 环境；使用 `LocalDate` 需 API 26+ 或 `coreLibraryDesugaring`）。  
-> `3.1.0` 对 `3.0.0` 完全源码与二进制兼容；从 `2.0.0` 升级的用户请参见 [第 8 节：版本演进与迁移](#8-版本演进与迁移)。
+> `3.1.1` 对 `3.0.0` / `3.1.0` 完全源码与二进制兼容（开启 `-Xjvm-default=all-compatibility` 生成真 JVM `default` 接口方法并保留 `DefaultImpls` 桥接）；从 `2.0.0` 升级的用户请参见 [第 8 节：版本演进与迁移](#8-版本演进与迁移)。
 
 ---
 
@@ -487,8 +487,9 @@ stateDiagram-v2
 
 ## 8. 版本演进与迁移
 
-### 3.0.0 → 3.1.0（完全兼容增量）
+### 3.0.0 → 3.1.1（完全兼容增量）
 
+- `3.1.1` 开启 `-Xjvm-default=all-compatibility`，使 `FirstPageHooks` / `NextPageHooks`（含新增的 `onBorrowedPageResult`）编译为真 JVM `default` 方法并保留 `DefaultImpls` 桥接，确保未重新编译的 `3.0.0` 二进制与纯 Java 实现都不会触发 `AbstractMethodError`。
 - `FirstPageRequest` / `NextPageRequest` / `CacheLookupRequest` / `CacheStoreRequest` 新增 `bypassCache: Boolean = false`（`CacheStoreRequest` 同时透传 `requestId: String? = null`），将「绕过共享缓存并刷新回填」纳入会话编排一等语义。
 - `DefaultBorrowedSession` 调整 `BorrowedPageCache.store` 时序为 **`aroundBorrowedRequest` 返回之后、`postProcess` 之前**，消除翻页绕过缓存时「等待遥测核验回调」的竞态与超时风险。
 - 新增不可变且日志脱敏的 `SearchCacheFillReceipt`，支持在单次翻页/首屏 `BorrowedPageCache` 实例上按操作粒度持有回填凭证，避免并发同 Key 相互覆盖。

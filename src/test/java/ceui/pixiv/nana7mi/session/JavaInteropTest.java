@@ -6,10 +6,13 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 
 /**
@@ -140,5 +143,41 @@ public class JavaInteropTest {
             assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, session.getBorrowSource());
             assertEquals(BorrowedSessionState.Idle.INSTANCE, session.getState());
         }
+    }
+
+    @Test
+    public void hooksExposeRealJvmDefaultMethodsAndPreserveDefaultImplsForBinaryCompat() throws Exception {
+        Method firstHookMethod = FirstPageHooks.class.getMethod("onBorrowedPageResult", boolean.class);
+        assertTrue(firstHookMethod.isDefault());
+        assertFalse(Modifier.isAbstract(firstHookMethod.getModifiers()));
+
+        Method nextHookMethod = NextPageHooks.class.getMethod("onBorrowedPageResult", boolean.class);
+        assertTrue(nextHookMethod.isDefault());
+        assertFalse(Modifier.isAbstract(nextHookMethod.getModifiers()));
+
+        // DefaultImpls must stay present for classes compiled against 3.0.0.
+        assertNotNull(Class.forName("ceui.pixiv.nana7mi.session.FirstPageHooks$DefaultImpls"));
+        assertNotNull(Class.forName("ceui.pixiv.nana7mi.session.NextPageHooks$DefaultImpls"));
+
+        // Java callers can override only the hook callback they care about without stubbing suspend methods.
+        AtomicBoolean observedFirst = new AtomicBoolean(false);
+        FirstPageHooks javaFirstHooks = new FirstPageHooks() {
+            @Override
+            public void onBorrowedPageResult(boolean fromCache) {
+                observedFirst.set(fromCache);
+            }
+        };
+        javaFirstHooks.onBorrowedPageResult(true);
+        assertTrue(observedFirst.get());
+
+        AtomicBoolean observedNext = new AtomicBoolean(true);
+        NextPageHooks javaNextHooks = new NextPageHooks() {
+            @Override
+            public void onBorrowedPageResult(boolean fromCache) {
+                observedNext.set(fromCache);
+            }
+        };
+        javaNextHooks.onBorrowedPageResult(false);
+        assertFalse(observedNext.get());
     }
 }

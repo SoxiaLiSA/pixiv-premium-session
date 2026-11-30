@@ -7,7 +7,7 @@ plugins {
 }
 
 group = providers.gradleProperty("group").orElse("com.github.SoxiaLiSA").get()
-version = providers.gradleProperty("version").orElse("3.1.0").get()
+version = providers.gradleProperty("version").orElse("3.1.1").get()
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -24,6 +24,9 @@ kotlin {
     explicitApi()
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_11)
+        // Emit real JVM default methods on interfaces (e.g. FirstPageHooks / NextPageHooks)
+        // while keeping DefaultImpls bridges so 3.0.x compiled binaries and Java callers stay compatible.
+        freeCompilerArgs.add("-Xjvm-default=all-compatibility")
     }
 }
 
