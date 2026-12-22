@@ -143,6 +143,20 @@ public class JavaInteropTest {
             assertEquals(BorrowSource.SHAFT_GITHUB_RELEASE, session.getBorrowSource());
             assertEquals(BorrowedSessionState.Idle.INSTANCE, session.getState());
         }
+
+        PixShaftBorrowConfig borrowConfig = PixShaftBorrowClient.builder()
+                .clientId("ps_demo_client")
+                .clientSecret("demo-secret-0123456789")
+                .borrowSource("pexiov", "release")
+                .sessionStore(PixShaftSessionStore.inMemory())
+                .build();
+        assertFalse(borrowConfig.toString().contains("demo-secret-0123456789"));
+        try (PixShaftBorrowClient borrowClient = new PixShaftBorrowClient(borrowConfig)) {
+            assertFalse(borrowClient.isClosed());
+            assertEquals("pexiov", borrowClient.getBorrowSource().getApp());
+            assertEquals("pexiov-release", borrowClient.getBorrowSource().getId());
+            assertNotNull(borrowClient.newSession());
+        }
     }
 
     @Test
