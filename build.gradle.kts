@@ -7,7 +7,7 @@ plugins {
 }
 
 group = providers.gradleProperty("group").orElse("com.github.SoxiaLiSA").get()
-version = providers.gradleProperty("version").orElse("3.2.0").get()
+version = providers.gradleProperty("version").orElse("3.3.0").get()
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11

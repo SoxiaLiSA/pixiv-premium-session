@@ -21,7 +21,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.SoxiaLiSA:pixiv-premium-session:3.2.0")
+    implementation("com.github.SoxiaLiSA:pixiv-premium-session:3.3.0")
 }
 ```
 
@@ -42,12 +42,18 @@ val client = PixShaftBorrowClient.create {
     clientId = BuildConfig.PIXSHAFT_CLIENT_ID
     clientSecret = BuildConfig.PIXSHAFT_CLIENT_SECRET
     borrowSource = BorrowSource.variant("my-app", "release")
+    appVersion = BuildConfig.VERSION_NAME
+    appChannel = if (BuildConfig.DEBUG) "debug" else "release"
     // Android 推荐传入 noBackupFilesDir，用于本地持久化会话状态
     storageDirectory = File(context.noBackupFilesDir, "pixiv-premium-session")
     // 识别 Pixiv API 返回的 HTTP 400 OAuth 过期错误，触发自动刷新并重试一次
     authFailureClassifier = PixivOAuthFailureMatcher.classifier(
         httpStatus = { (it as? retrofit2.HttpException)?.code() },
         errorBody = { (it as retrofit2.HttpException).response()?.errorBody()?.string() },
+    )
+    // 可选：提取上游 HTTP 状态码供借号遥测排障
+    telemetryErrorClassifier = BorrowTelemetryErrorClassifier.create(
+        httpStatus = { (it as? retrofit2.HttpException)?.code() },
     )
 }
 ```
@@ -58,26 +64,36 @@ val client = PixShaftBorrowClient.create {
 
 ### 2. 发起搜索与翻页
 
-每次发起新的搜索时调用 `client.newSession()`，该次搜索的首屏与后续翻页复用同一个会话实例：
+每次发起新的搜索时调用 `client.newSession()` 与 `client.beginTelemetryFlow(...)`，该次搜索的首屏与后续翻页复用同一份会话与遥测流实例：
 
 ```kotlin
 val session = client.newSession()
+val telemetryFlow = client.beginTelemetryFlow(
+    requesterUid = currentPixivUid,
+    contentType = SearchCacheKind.ILLUST,
+    query = query,
+)
 
 val firstPage: SearchPage = session.executeFirstPage {
     requesterUid = currentPixivUid
+    hooks = telemetryFlow.firstPageHooks()
     fallback { previewSearch(query) }
     request { access -> officialSearch(query, access.authorizationHeader()) }
 }
 
-// 翻页复用同一会话；nextUrl 取自上一页响应
+// 翻页复用同一会话与遥测流；nextUrl 取自上一页响应
 require(SearchCacheProtocol.isSafePixivNextUrl(nextUrl))
 val nextPage: SearchPage = session.executeNextPage {
     requesterUid = currentPixivUid
+    hooks = telemetryFlow.nextPageHooks()
     directRequest { nextPageWithOwnToken(nextUrl) }
     endPagination { SearchPage.emptyTerminal() }
     request { access -> officialNextPage(nextUrl, access.authorizationHeader()) }
 }
 ```
+
+- 绑定 `telemetryFlow.firstPageHooks()` / `telemetryFlow.nextPageHooks()` 后，SDK 会自动完成 `flow_started`、`request`（首屏 / 翻页 / 缓存命中 / 降级）与 `flow_terminal` 的批量上报、本地落盘重试以及退出登录前的刷新，不影响正常搜索链路。
+- 如需自定义额外回调，可传入委托：`telemetryFlow.firstPageHooks(customHooks)`。
 
 - `request` 回调仅接收最小权限的 `BorrowedAccess`（包含 `uid`、`accessToken`、`expiresAtMs`），调用 `access.authorizationHeader()` 即可作为 `Authorization` 请求头发送。
 - `fallback` 在 Premium 会话暂不可用时触发降级（如走预览搜索）；`directRequest` 在当前会话走自有账号时继续翻页；`endPagination` 在翻页过程中会话失效时平滑结束分页。

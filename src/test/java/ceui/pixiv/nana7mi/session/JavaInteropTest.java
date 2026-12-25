@@ -118,6 +118,39 @@ public class JavaInteropTest {
         assertNull(receiptStore.consume(42L, SearchCacheKind.ILLUST, key));
 
         SearchRouteDecision route = PixivSearchRouting.decide(false, PixivSearchSorts.POPULAR_DESC, null, null, true);
+
+        BorrowTelemetryPolicy telemetryPolicy = BorrowTelemetryPolicy.builder()
+                .flushIntervalMs(15_000L)
+                .flushThresholdEvents(10)
+                .maxBatchEvents(25)
+                .maxStoredEvents(100)
+                .retryDelayMs(5_000L)
+                .logoutFlushTimeoutMs(1_000L)
+                .build();
+        assertEquals(15_000L, telemetryPolicy.getFlushIntervalMs());
+        assertEquals(25, telemetryPolicy.getMaxBatchEvents());
+
+        BorrowTelemetryErrorClassifier errorClassifier = BorrowTelemetryErrorClassifier.create(
+                error -> (error instanceof IllegalStateException) ? 503 : null
+        );
+        BorrowTelemetryErrorInfo errInfo = errorClassifier.classify(new IllegalStateException("down"));
+        assertEquals("http", errInfo.getErrorType());
+        assertEquals(Integer.valueOf(503), errInfo.getHttpStatus());
+        assertEquals("http_503", errInfo.getDefaultReason());
+
+        PixShaftBorrowConfig telemetryBorrowConfig = PixShaftBorrowConfig.builder()
+                .clientId("ps_java_client")
+                .clientSecret("java-secret-0123456789")
+                .borrowSource("java-app", "release")
+                .appVersion("2.0.0")
+                .appChannel("github")
+                .telemetryEnabled(true)
+                .telemetryErrorClassifier(errorClassifier)
+                .telemetryPolicy(telemetryPolicy)
+                .build();
+        assertEquals("2.0.0", telemetryBorrowConfig.getAppVersion());
+        assertEquals("github", telemetryBorrowConfig.getAppChannel());
+        assertTrue(telemetryBorrowConfig.getTelemetryEnabled());
         assertEquals(new SearchRouteDecision.BorrowedOfficial(BorrowFallbackTarget.POPULAR_PREVIEW), route);
         assertTrue(PixivOAuthFailureMatcher.isAccessTokenExpired(400, PixivOAuthFailureMatcher.OAUTH_PROCESS_ERROR));
         assertFalse(PixivOAuthFailureMatcher.isAccessTokenExpired(401, PixivOAuthFailureMatcher.OAUTH_PROCESS_ERROR));

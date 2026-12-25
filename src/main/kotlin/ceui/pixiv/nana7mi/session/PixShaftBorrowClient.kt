@@ -11,12 +11,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Immutable configuration for [PixShaftBorrowClient].
@@ -45,6 +48,11 @@ public class PixShaftBorrowConfig private constructor(
     public val observer: SessionObserver,
     public val tokenValidDurationMs: Long,
     public val ioDispatcher: CoroutineDispatcher,
+    public val appVersion: String,
+    public val appChannel: String,
+    public val telemetryEnabled: Boolean,
+    public val telemetryErrorClassifier: BorrowTelemetryErrorClassifier,
+    public val telemetryPolicy: BorrowTelemetryPolicy,
 ) {
     /** Creates a mutable [Builder] initialized with all properties of this config. */
     public fun newBuilder(): Builder = Builder()
@@ -66,6 +74,11 @@ public class PixShaftBorrowConfig private constructor(
         .observer(observer)
         .tokenValidDurationMs(tokenValidDurationMs)
         .ioDispatcher(ioDispatcher)
+        .appVersion(appVersion)
+        .appChannel(appChannel)
+        .telemetryEnabled(telemetryEnabled)
+        .telemetryErrorClassifier(telemetryErrorClassifier)
+        .telemetryPolicy(telemetryPolicy)
 
     override fun toString(): String =
         "PixShaftBorrowConfig(clientId=$clientId, clientSecret=<redacted>, borrowSource=$borrowSource, baseUrl=$baseUrl)"
@@ -90,6 +103,11 @@ public class PixShaftBorrowConfig private constructor(
         public var observer: SessionObserver = SessionObserver.NO_OP
         public var tokenValidDurationMs: Long = Nana7miSessionConfig.DEFAULT_TOKEN_VALID_DURATION_MS
         public var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+        public var appVersion: String = "unknown"
+        public var appChannel: String = ""
+        public var telemetryEnabled: Boolean = true
+        public var telemetryErrorClassifier: BorrowTelemetryErrorClassifier = BorrowTelemetryErrorClassifier.DEFAULT
+        public var telemetryPolicy: BorrowTelemetryPolicy = BorrowTelemetryPolicy.DEFAULT
 
         public fun clientId(clientId: String): Builder = apply { this.clientId = clientId }
         public fun clientSecret(clientSecret: String): Builder = apply { this.clientSecret = clientSecret }
@@ -123,6 +141,15 @@ public class PixShaftBorrowConfig private constructor(
         public fun observer(observer: SessionObserver): Builder = apply { this.observer = observer }
         public fun tokenValidDurationMs(ms: Long): Builder = apply { this.tokenValidDurationMs = ms }
         public fun ioDispatcher(dispatcher: CoroutineDispatcher): Builder = apply { this.ioDispatcher = dispatcher }
+        public fun appVersion(version: String): Builder = apply { this.appVersion = version }
+        public fun appChannel(channel: String): Builder = apply { this.appChannel = channel }
+        public fun telemetryEnabled(enabled: Boolean): Builder = apply { this.telemetryEnabled = enabled }
+        public fun telemetryErrorClassifier(classifier: BorrowTelemetryErrorClassifier): Builder = apply {
+            this.telemetryErrorClassifier = classifier
+        }
+        public fun telemetryPolicy(policy: BorrowTelemetryPolicy): Builder = apply {
+            this.telemetryPolicy = policy
+        }
 
         public fun build(): PixShaftBorrowConfig {
             val cleanClientId = clientId.trim()
@@ -138,6 +165,12 @@ public class PixShaftBorrowConfig private constructor(
             }
             require(tokenValidDurationMs > 0L) { "tokenValidDurationMs must be positive" }
             val resolvedTransport = httpTransport ?: PixShaftHttpTransport.default(ioDispatcher = ioDispatcher)
+            val resolvedVersion = appVersion.trim().ifEmpty { "unknown" }.take(BorrowTelemetryEvent.VERSION_MAX_CHARS)
+            val derivedChannel = resolvedSource.id
+                .removePrefix("${resolvedSource.app}-")
+                .takeIf { it != resolvedSource.id && it.isNotBlank() }
+                ?: "default"
+            val resolvedChannel = appChannel.trim().ifEmpty { derivedChannel }.take(BorrowTelemetryEvent.VERSION_MAX_CHARS)
             return PixShaftBorrowConfig(
                 clientId = cleanClientId,
                 clientSecret = clientSecret,
@@ -157,6 +190,11 @@ public class PixShaftBorrowConfig private constructor(
                 observer = observer,
                 tokenValidDurationMs = tokenValidDurationMs,
                 ioDispatcher = ioDispatcher,
+                appVersion = resolvedVersion,
+                appChannel = resolvedChannel,
+                telemetryEnabled = telemetryEnabled,
+                telemetryErrorClassifier = telemetryErrorClassifier,
+                telemetryPolicy = telemetryPolicy,
             )
         }
     }
@@ -204,6 +242,21 @@ public class PixShaftBorrowClient(
 
     private val authMutex: Mutex = Mutex()
     private val drainMutex: Mutex = Mutex()
+    private val telemetryMutex: Mutex = Mutex()
+    private val telemetryFlushMutex: Mutex = Mutex()
+    private val telemetryBufferLock: Any = Any()
+    private val telemetryBuffer: ArrayList<BorrowTelemetryEvent> = ArrayList()
+    private val telemetryQueue: ArrayList<BorrowTelemetryEvent> = ArrayList()
+    private var telemetryLoaded: Boolean = false
+    private var telemetryFlushJob: Job? = null
+    private var telemetryNextRetryAtMonoNanos: Long? = null
+
+    private val appVersion: String = config.appVersion
+    private val appChannel: String = config.appChannel
+    private val telemetryEnabled: Boolean = config.telemetryEnabled
+    private val telemetryErrorClassifier: BorrowTelemetryErrorClassifier = config.telemetryErrorClassifier
+    private val telemetryPolicy: BorrowTelemetryPolicy = config.telemetryPolicy
+
     private val backgroundScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val lastRequesterUid: AtomicLong = AtomicLong(0L)
     private var pendingRefreshOldToken: String? = null
@@ -243,6 +296,52 @@ public class PixShaftBorrowClient(
 
     /** Creates an isolated [BorrowedSession] for a new search query. */
     public fun newSession(): BorrowedSession<PixShaftAccountPayload> = engine.newSession()
+
+    /**
+     * Opens one flow- and request-level borrow telemetry tracker aligned with PixShaft's
+     * `/v1/account/nana7mi/telemetry/batch` contract.
+     *
+     * Returns `null` when telemetry is disabled, the client is closed, or [requesterUid] is not
+     * positive. Bind the returned flow to [BorrowedSession.executeFirstPage] and
+     * [BorrowedSession.executeNextPage] via [BorrowTelemetryFlow.firstPageHooks] and
+     * [BorrowTelemetryFlow.nextPageHooks].
+     */
+    @JvmOverloads
+    public fun beginTelemetryFlow(
+        requesterUid: Long,
+        contentType: SearchCacheKind,
+        query: String,
+        initialRoute: BorrowTelemetryRoute = BorrowTelemetryRoute.BORROWED_OFFICIAL,
+        initialReason: String? = null,
+    ): BorrowTelemetryFlow? {
+        if (!telemetryEnabled || isClosed || requesterUid <= 0L) return null
+        lastRequesterUid.set(requesterUid)
+        return BorrowTelemetryFlow(
+            flowId = BorrowTelemetryFlow.newFlowId(),
+            requesterUid = requesterUid,
+            contentType = contentType,
+            query = query.take(BorrowTelemetryEvent.QUERY_MAX_CHARS),
+            initialRoute = initialRoute,
+            initialReason = initialReason,
+            appVersion = appVersion,
+            appChannel = appChannel,
+            borrowSource = borrowSource,
+            clock = clock,
+            errorClassifier = telemetryErrorClassifier,
+            sink = ::enqueueTelemetryEvent,
+        )
+    }
+
+    /**
+     * Persists and delivers all queued borrow telemetry batches to
+     * `POST /v1/account/nana7mi/telemetry/batch`.
+     *
+     * Returns the total number of events acknowledged by the server in this call.
+     */
+    public suspend fun flushTelemetry(): Int {
+        if (!telemetryEnabled || isClosed) return 0
+        return flushTelemetryInternal(onlyUid = null, ignoreBackoff = true)
+    }
 
     /**
      * Queries the read-only borrow quota usage for [requesterUid] (`POST /v1/account/nana7mi/quota`).
@@ -355,10 +454,23 @@ public class PixShaftBorrowClient(
     }
 
     /**
-     * Revokes the current scoped borrow session on PixShaft (`POST /v1/borrow/logout`) and clears
-     * local session tokens. Safe to call repeatedly.
+     * Flushes pending telemetry for the active session, revokes the current scoped borrow session
+     * on PixShaft (`POST /v1/borrow/logout`), and clears local session tokens. Safe to call repeatedly.
      */
     public suspend fun logout() {
+        val preLogoutUid = withContext(ioDispatcher) { store.loadSession()?.uid }
+            ?: lastRequesterUid.get()
+        if (telemetryEnabled && !isClosed && preLogoutUid > 0L && telemetryPolicy.logoutFlushTimeoutMs > 0L) {
+            try {
+                withTimeoutOrNull(telemetryPolicy.logoutFlushTimeoutMs) {
+                    flushTelemetryInternal(onlyUid = preLogoutUid, ignoreBackoff = true)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best-effort telemetry delivery before revoking the session.
+            }
+        }
         val (deviceId, stored) = authMutex.withLock {
             withContext(ioDispatcher) {
                 val dev = store.loadOrCreateDeviceId()
@@ -393,6 +505,241 @@ public class PixShaftBorrowClient(
     override fun close() {
         backgroundScope.cancel()
         engine.close()
+    }
+
+    private fun enqueueTelemetryEvent(event: BorrowTelemetryEvent) {
+        if (!telemetryEnabled || isClosed || !event.isValid()) return
+        val bufferedSize = synchronized(telemetryBufferLock) {
+            while (telemetryBuffer.size >= telemetryPolicy.maxStoredEvents) {
+                telemetryBuffer.removeAt(0)
+            }
+            telemetryBuffer.add(event)
+            telemetryBuffer.size
+        }
+        backgroundScope.launch {
+            telemetryMutex.withLock {
+                if (isClosed) return@withLock
+                drainTelemetryBufferLocked()
+                if (telemetryQueue.isNotEmpty()) {
+                    val immediate = telemetryQueue.size >= telemetryPolicy.flushThresholdEvents ||
+                        bufferedSize >= telemetryPolicy.flushThresholdEvents
+                    scheduleTelemetryFlushLocked(immediate = immediate)
+                }
+            }
+        }
+    }
+
+    private fun scheduleTelemetryFlush(immediate: Boolean, explicitDelayMs: Long? = null) {
+        if (!telemetryEnabled || isClosed) return
+        backgroundScope.launch {
+            telemetryMutex.withLock {
+                if (isClosed) return@withLock
+                scheduleTelemetryFlushLocked(immediate = immediate, explicitDelayMs = explicitDelayMs)
+            }
+        }
+    }
+
+    private fun remainingTelemetryBackoffMsLocked(): Long {
+        val deadline = telemetryNextRetryAtMonoNanos ?: return 0L
+        val remainingNanos = deadline - clock.monotonicNanos()
+        if (remainingNanos <= 0L) {
+            telemetryNextRetryAtMonoNanos = null
+            return 0L
+        }
+        return (remainingNanos + 999_999L) / 1_000_000L
+    }
+
+    private fun scheduleTelemetryFlushLocked(immediate: Boolean, explicitDelayMs: Long? = null) {
+        if (!telemetryEnabled || isClosed) return
+        val remainingBackoffMs = remainingTelemetryBackoffMsLocked()
+        val targetDelayMs = explicitDelayMs?.coerceAtLeast(remainingBackoffMs)
+            ?: if (immediate) {
+                remainingBackoffMs
+            } else {
+                maxOf(telemetryPolicy.flushIntervalMs, remainingBackoffMs)
+            }
+        val existing = telemetryFlushJob
+        if (existing != null && existing.isActive) {
+            if (!immediate || remainingBackoffMs > 0L) return
+            existing.cancel()
+        }
+        telemetryFlushJob = backgroundScope.launch {
+            if (targetDelayMs > 0L) delay(targetDelayMs)
+            telemetryMutex.withLock {
+                if (telemetryFlushJob === coroutineContext[Job]) {
+                    telemetryFlushJob = null
+                }
+            }
+            flushTelemetryInternal(onlyUid = null, ignoreBackoff = false)
+        }
+    }
+
+    private suspend fun drainTelemetryBufferLocked() {
+        if (!telemetryLoaded) {
+            val persisted = withContext(ioDispatcher) { store.loadPendingTelemetryEvents() }
+            for (rawMap in persisted) {
+                val parsed = BorrowTelemetryEvent.fromWireMap(rawMap) ?: continue
+                telemetryQueue.add(parsed)
+            }
+            telemetryLoaded = true
+        }
+        val drained = synchronized(telemetryBufferLock) {
+            if (telemetryBuffer.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList(telemetryBuffer).also { telemetryBuffer.clear() }
+            }
+        }
+        if (drained.isNotEmpty()) {
+            telemetryQueue.addAll(drained)
+        }
+        var trimmed = false
+        while (telemetryQueue.size > telemetryPolicy.maxStoredEvents) {
+            telemetryQueue.removeAt(0)
+            trimmed = true
+        }
+        if (drained.isNotEmpty() || trimmed) {
+            persistTelemetryQueueLocked()
+        }
+    }
+
+    private suspend fun persistTelemetryQueueLocked() {
+        val wire = telemetryQueue.map { it.toWireMap() }
+        withContext(ioDispatcher) { store.savePendingTelemetryEvents(wire) }
+    }
+
+    private suspend fun flushTelemetryInternal(onlyUid: Long?, ignoreBackoff: Boolean): Int =
+        telemetryFlushMutex.withLock {
+            var totalDelivered = 0
+            var retryAfterBackoffMs: Long? = null
+
+            while (true) {
+                val (targetUid, batch) = telemetryMutex.withLock {
+                    drainTelemetryBufferLocked()
+                    if (!ignoreBackoff) {
+                        val remaining = remainingTelemetryBackoffMsLocked()
+                        if (remaining > 0L) {
+                            retryAfterBackoffMs = remaining
+                            return@withLock 0L to emptyList<BorrowTelemetryEvent>()
+                        }
+                    }
+                    if (telemetryQueue.isEmpty()) {
+                        return@withLock 0L to emptyList<BorrowTelemetryEvent>()
+                    }
+                    val chosenUid = selectBatchUidLocked(onlyUid)
+                        ?: return@withLock 0L to emptyList<BorrowTelemetryEvent>()
+                    val selected = ArrayList<BorrowTelemetryEvent>(minOf(telemetryPolicy.maxBatchEvents, telemetryQueue.size))
+                    for (ev in telemetryQueue) {
+                        if (ev.requesterUid == chosenUid) {
+                            selected.add(ev)
+                            if (selected.size >= telemetryPolicy.maxBatchEvents) break
+                        }
+                    }
+                    chosenUid to selected
+                }
+                if (batch.isEmpty()) break
+
+                val delivery = postTelemetryBatch(targetUid, batch)
+                val sentIds = batch.mapTo(HashSet(batch.size)) { it.eventId }
+                when (delivery) {
+                    is TelemetryDelivery.Delivered -> {
+                        totalDelivered += batch.size
+                        telemetryMutex.withLock {
+                            drainTelemetryBufferLocked()
+                            telemetryQueue.removeAll { it.eventId in sentIds }
+                            telemetryNextRetryAtMonoNanos = null
+                            persistTelemetryQueueLocked()
+                        }
+                    }
+                    TelemetryDelivery.DropPermanent -> {
+                        telemetryMutex.withLock {
+                            drainTelemetryBufferLocked()
+                            telemetryQueue.removeAll { it.eventId in sentIds }
+                            persistTelemetryQueueLocked()
+                        }
+                    }
+                    is TelemetryDelivery.RetryLater -> {
+                        val backoffMs = delivery.backoffMs
+                        telemetryMutex.withLock {
+                            telemetryNextRetryAtMonoNanos = clock.monotonicNanos() + backoffMs * 1_000_000L
+                        }
+                        retryAfterBackoffMs = backoffMs
+                        break
+                    }
+                }
+            }
+
+            if (retryAfterBackoffMs != null) {
+                telemetryMutex.withLock {
+                    drainTelemetryBufferLocked()
+                    if (telemetryQueue.isNotEmpty()) {
+                        scheduleTelemetryFlushLocked(immediate = false, explicitDelayMs = retryAfterBackoffMs)
+                    }
+                }
+            }
+            totalDelivered
+        }
+
+    private suspend fun selectBatchUidLocked(onlyUid: Long?): Long? {
+        if (onlyUid != null) {
+            return onlyUid.takeIf { uid -> telemetryQueue.any { it.requesterUid == uid } }
+        }
+        val activeUid = lastRequesterUid.get().takeIf { it > 0L }
+            ?: withContext(ioDispatcher) { store.loadSession()?.uid }
+        if (activeUid != null && telemetryQueue.any { it.requesterUid == activeUid }) {
+            return activeUid
+        }
+        return telemetryQueue.firstOrNull()?.requesterUid
+    }
+
+    private suspend fun postTelemetryBatch(
+        requesterUid: Long,
+        batch: List<BorrowTelemetryEvent>,
+    ): TelemetryDelivery {
+        return try {
+            val body = LinkedHashMap<String, Any?>(1)
+            body["events"] = batch.map { it.toWireMap() }
+            val response = executeAuthenticatedPost(
+                requesterUid = requesterUid,
+                path = "v1/account/nana7mi/telemetry/batch",
+                bodyMap = body,
+                extraHeaders = borrowHeaders(borrowSource),
+            )
+            when {
+                response.isSuccessful -> {
+                    val ackOk = try {
+                        val obj = MinimalJson.parseObject(response.body)
+                        MinimalJson.asBoolean(obj["ok"]) == true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (ackOk) TelemetryDelivery.Delivered
+                    else TelemetryDelivery.RetryLater(telemetryPolicy.retryDelayMs)
+                }
+                response.statusCode == 429 -> {
+                    val retrySec = response.header("Retry-After")?.trim()?.toLongOrNull()
+                    val backoffMs = if (retrySec != null && retrySec > 0L) {
+                        (retrySec * 1_000L).coerceIn(1_000L, 3_600_000L)
+                    } else {
+                        telemetryPolicy.retryDelayMs
+                    }
+                    TelemetryDelivery.RetryLater(backoffMs)
+                }
+                response.statusCode == 400 || response.statusCode == 413 || response.statusCode == 422 ->
+                    TelemetryDelivery.DropPermanent
+                else -> TelemetryDelivery.RetryLater(telemetryPolicy.retryDelayMs)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            TelemetryDelivery.RetryLater(telemetryPolicy.retryDelayMs)
+        }
+    }
+
+    private sealed interface TelemetryDelivery {
+        data object Delivered : TelemetryDelivery
+        data object DropPermanent : TelemetryDelivery
+        class RetryLater(val backoffMs: Long) : TelemetryDelivery
     }
 
     private fun scheduleDrainPendingReports(requesterUid: Long) {
@@ -447,6 +794,7 @@ public class PixShaftBorrowClient(
                     parseDispatchResponse(response.body).also {
                         if (it is AcquireResult.Success) {
                             scheduleDrainPendingReports(request.requesterUid)
+                            if (telemetryEnabled) scheduleTelemetryFlush(immediate = false)
                         }
                     }
                 }

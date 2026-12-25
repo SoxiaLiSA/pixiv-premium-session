@@ -72,6 +72,12 @@ public interface PixShaftSessionStore {
 
     public fun removePendingInvalidReport(uid: Long)
 
+    /** Loads any persisted borrow telemetry event maps awaiting delivery. */
+    public fun loadPendingTelemetryEvents(): List<Map<String, Any?>> = emptyList()
+
+    /** Atomically replaces the persisted borrow telemetry outbox with [events]. */
+    public fun savePendingTelemetryEvents(events: List<Map<String, Any?>>): Boolean = true
+
     public companion object {
         /** Thread-safe in-memory store suitable for tests or ephemeral JVM processes. */
         @JvmStatic
@@ -100,6 +106,7 @@ private class InMemoryPixShaftSessionStore : PixShaftSessionStore {
     private var session: PixShaftStoredSession? = null
     private val onlineReports = LinkedHashMap<Long, PixShaftAccountPayload>()
     private val invalidReports = LinkedHashMap<Long, String>()
+    private var telemetryEvents: List<Map<String, Any?>> = emptyList()
 
     override fun loadOrCreateDeviceId(): String = synchronized(lock) {
         deviceId ?: PixShaftSessionStore.generateDeviceId().also { deviceId = it }
@@ -147,6 +154,17 @@ private class InMemoryPixShaftSessionStore : PixShaftSessionStore {
     override fun removePendingInvalidReport(uid: Long) {
         synchronized(lock) { invalidReports.remove(uid) }
     }
+
+    override fun loadPendingTelemetryEvents(): List<Map<String, Any?>> = synchronized(lock) {
+        telemetryEvents.map { LinkedHashMap(it) }
+    }
+
+    override fun savePendingTelemetryEvents(events: List<Map<String, Any?>>): Boolean {
+        synchronized(lock) {
+            telemetryEvents = events.map { LinkedHashMap(it) }
+        }
+        return true
+    }
 }
 
 private class FileBackedPixShaftSessionStore(
@@ -157,6 +175,7 @@ private class FileBackedPixShaftSessionStore(
     private val deviceFile = File(directory, "device_id.txt")
     private val sessionFile = File(directory, "session.json")
     private val outboxFile = File(directory, "outbox.json")
+    private val telemetryOutboxFile = File(directory, "telemetry_outbox.json")
 
     private var cachedDeviceId: String? = null
     private var sessionLoaded = false
@@ -164,6 +183,8 @@ private class FileBackedPixShaftSessionStore(
     private var outboxLoaded = false
     private val onlineReports = LinkedHashMap<Long, PixShaftAccountPayload>()
     private val invalidReports = LinkedHashMap<Long, String>()
+    private var telemetryLoaded = false
+    private var cachedTelemetryEvents: List<Map<String, Any?>> = emptyList()
 
     override fun loadOrCreateDeviceId(): String = synchronized(lock) {
         cachedDeviceId?.let { return it }
@@ -254,6 +275,42 @@ private class FileBackedPixShaftSessionStore(
             if (invalidReports.remove(uid) != null) {
                 persistOutboxLocked()
             }
+        }
+    }
+
+    override fun loadPendingTelemetryEvents(): List<Map<String, Any?>> = synchronized(lock) {
+        ensureTelemetryLoaded()
+        cachedTelemetryEvents.map { LinkedHashMap(it) }
+    }
+
+    override fun savePendingTelemetryEvents(events: List<Map<String, Any?>>): Boolean = synchronized(lock) {
+        telemetryLoaded = true
+        val copy = events.map { LinkedHashMap(it) }
+        cachedTelemetryEvents = copy
+        if (copy.isEmpty()) {
+            runCatching { if (telemetryOutboxFile.exists()) telemetryOutboxFile.delete() }.isSuccess
+        } else {
+            val root = LinkedHashMap<String, Any?>()
+            root["events"] = copy
+            writeAtomic(telemetryOutboxFile, MinimalJson.encode(root))
+        }
+    }
+
+    private fun ensureTelemetryLoaded() {
+        if (telemetryLoaded) return
+        telemetryLoaded = true
+        val raw = readTextOrNull(telemetryOutboxFile) ?: return
+        try {
+            val root = MinimalJson.parseObject(raw)
+            val list = MinimalJson.asList(root["events"]) ?: return
+            val restored = ArrayList<Map<String, Any?>>(list.size)
+            for (item in list) {
+                val obj = MinimalJson.asObject(item) ?: continue
+                restored.add(LinkedHashMap(obj))
+            }
+            cachedTelemetryEvents = restored
+        } catch (_: Exception) {
+            // Corrupt telemetry outbox is isolated safely rather than crashing startup.
         }
     }
 
